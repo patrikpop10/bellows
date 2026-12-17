@@ -12,23 +12,23 @@
 
 ## 1. Product definition
 
-A single-binary, stateless pub/sub message router in the NATS mold: clients connect over TCP,
-speak the NATS wire protocol, publish to **subjects**, and subscribers receive fan-out copies with
-**wildcard matching** (`*`, `>`) and **queue groups** (load-balanced delivery). Request/reply comes
-for free from the same primitive (reply subject on the message). Millisecond-free routing, no disk,
-no queues that grow unboundedly.
+A single-binary, stateless pub/sub message router with **NATS-comparable semantics** but its own
+wire protocol — **BWP (Bellows Wire Protocol)**, a compact binary framing: clients connect over TCP,
+publish to **subjects**, and subscribers receive fan-out copies with **wildcard matching** (`*`, `>`)
+and **queue groups** (load-balanced delivery). Request/reply comes for free from the same primitive
+(reply subject on the message). Millisecond-free routing, no disk, no queues that grow unboundedly.
 
 ### In scope for v1 (mirrors gnatsd "core server")
 
 | Feature | Notes |
 |---|---|
-| NATS text protocol | `INFO CONNECT SUB UNSUB PUB HPUB MSG PING PONG +OK -ERR` |
+| **BWP v0** (own binary protocol) | `HELLO / START / WELCOME / PING / PONG / REG / SUB / UNSUB / PUB / DELIVER / CLOSE` + capability negotiation — NATS-comparable semantics, not the NATS wire (§2 B2) |
 | Subject wildcards | `*` single token, `>` trailing, trie-based match |
 | Queue groups | round-robin within `(subject, group)`, per-delivery |
 | Request/reply | reply subject routing; no server-side machinery needed |
 | Client limits | `max_payload`, `max_subscriptions`, ping interval/timeout enforcement, auth timeout |
 | Slow consumer detection | bounded per-connection delivery ring; overflow ⇒ connection close (NATS `max_pending` semantics) |
-| Auth | token + username/password from CONNECT; TLS deferred (§12) |
+| Auth | token + username/password inside `START`; TLS deferred (§12) |
 | Ops | `/varz`-style stats (plain text or hand-rolled JSON), `/healthz` HTTP on a second port |
 | Graceful shutdown | stop accept → drain writers → close, bounded time |
 
@@ -40,13 +40,32 @@ no queues that grow unboundedly.
   one process, one logical "account".
 - **TLS, MQTT, WebSockets, $SYS telemetry streams, adaptive heartbeats, no-responders hints**.
 
-### Why wire-compatibility (decision, not default)
+### Why a native binary protocol (comparable, not compatible)
 
-Implementing the *real* NATS protocol instead of a cleaner binary one buys: the entire client
-ecosystem (Go/Rust/C/Java/.NET NATS clients) as our conformance suite, `nats bench` / `nats sub` /
-`nats pub` CLI as free load generators and smoke tests, and instant migration path for users.
-The text protocol is trivially parseable with SIMD (`IndexOf(CRLF)`, fixed-token dispatch), so the
-compat cost is near zero on our hot path.
+NATS wire compat buys an ecosystem — but only if we *want* to be a NATS drop-in. Owning the frame
+format instead aligns the protocol with what the toolkit is actually good at, and removes the
+protocol's real costs:
+
+- **Subject aliasing kills per-message string work.** `REG` maps a subject string to a connection-
+  scoped `u32` alias once; `PUB`/`DELIVER` carry the alias. Routing never parses or hashes a subject
+  string on the hot path — the intern table (B8) becomes a per-connection alias→id resolution, and
+  the wire header for a publish is a fixed 12-byte struct. Text NATS re-sends subject bytes every PUB.
+- **Anvil's codec layer fits exactly.** Fixed-size hot headers via G2 `[NativeStruct]` generated
+  codecs, varints for cold fields, `BinReader` zero-copy cursors over the connection ring — the
+  text protocol forced a hand-rolled span parser and left `BinReader/BinWriter` mostly unused.
+- **Binary-safe and capability-negotiated.** Subjects aren't limited by printable/`\r\n` edge cases;
+  HELLO/WELCOME negotiate max payload, alias limits, batching, auth methods — versioned from day
+  one instead of protocol-archaeology compat flags.
+- **Room for batching.** `MPUB` (many messages, one frame) can amortize framing and (later, under
+  the epoll engine B5) syscalls — impossible per-message in text NATS without header tricks.
+
+What we deliberately give up and how it's mitigated:
+
+| Loss | Mitigation |
+|---|---|
+| No nats.go/rs/CLI clients or `nats bench` | Ship `src/Bellows.Client` (AOT-friendly, shares the codec package) + `tools` bench CLI **as first-class deliverables** (new M1/M2) |
+| Conformance is self-referential | The protocol spec (`docs/PROTOCOL.md`) + a **shared golden wire corpus** exercised by both server and client test suites; JIT↔AOT interop matrix; mutation fuzz on both decode paths |
+| Ecosystem onboarding cost | Semantics stay NATS-mappable (subjects/`*`/`>`/queues/inboxes) so porting is mechanical; the retained NATS text parser (M0) seeds an optional **ingest bridge** in v1.x, not v1 scope |
 
 ---
 
@@ -55,20 +74,44 @@ compat cost is near zero on our hot path.
 | # | Decision | Rationale |
 |---|----------|-----------|
 | **B1** | **Standalone repository (`bellows`), standalone solution; Anvil consumed as the published `AnvilSharp.Toolkit` NuGet package** (central `Directory.Packages.props`, pinned, currently 0.1.2) | Product and library have different release cycles, CI, and issue surfaces — the app must not squat in the toolkit repo. The hard boundary keeps the frozen toolkit API honest: Bellows can't sneak a private knob into Anvil; every gap becomes a real upstream proposal. Doubles as the permanent live proof of the toolkit's "consumer from NuGet, AOT-clean" story (anvil M6 §17.2). Dev escape hatch for genuine toolkit bugs: `dotnet pack ../anvil -o .feed` + local-source restore (never committed as the primary source). Package bumps are deliberate commits in lockstep with toolkit releases. |
-| **B2** | **NATS wire protocol, byte-exact** (§1) | Free conformance + benchmark ecosystem; parser is SIMD-friendly anyway (§7). |
+| **B2** | **BWP — own binary wire protocol with NATS-comparable semantics; explicit non-goal to be wire-compatible** | Rationale + trade-off table in §1. Consequences that flow through this doc: client SDK and bench CLI become v1 deliverables (M1/M2), conformance becomes a shared golden-corpus problem (§9), and the protocol layer is Anvil-codec-native (G2 structs + `BinReader/BinWriter`) instead of a hand-rolled text state machine (B12). |
 | **B3** | **Routing happens inline on the connection's read path** (like gnatsd), not through a central dispatcher thread | One fewer cross-thread hop per message (~100 ns is the whole margin at 10 M msg/s); the registry read side is lock-free (§5) so inline routing doesn't serialize readers. Fan-out cost = one `MpMcRing.TryEnqueue` per matching subscription — exactly the handoff the Vyukov ring is built for. |
 | **B4** | **Shaped like this: `K` I/O workers, each connection owned by exactly one worker for read *and* write; other workers may *enqueue* to a connection's bounded `MpMcRing<MessageRef>`** | Ownership keeps per-connection buffers (`ByteRing` read side, write-staging side) single-threaded — legal under Anvil's threading rules (USAGE §8.1). Cross-thread delivery uses the one primitive the toolkit blesses for N+M: bounded Vyukov ring, `false` = backpressure signal (memory-model §3). Capacity per connection = configurable `max_pending` (default 512 messages / 8 MiB bytes). |
 | **B5** | **Two-phase I/O engine, decision gate at M3: (a) BCL `System.Net.Sockets` async + worker tasks, (b) custom `epoll`/`eventfd` reactor over raw fds via `Anvil.Interop.Libc`** | (a) ships in week one, AOT-safe, zero new syscalls code. (b) is where NATS-class numbers live (pinned cores, `writev` payload gather, no BCL async machinery on the hot path) but is a real engineering budget. We pick with **measurements at M3** (parser+router+ring microbench in isolation), not belief. The `IConnectionTransport` seam (§6) makes the swap an M3-sized change, not a rewrite. |
 | **B6** | **Payloads are refcounted native blocks** (`MsgBuf`: 32-byte header `{refs, len}` + payload, allocated from a size-classed free list over `IPageAllocator`) | A published message fans out to N subscriber rings; nobody copies the payload until a writer stages it to a socket. Producer allocates one block, `refs = 1 + matches` handed out during fan-out (plain stores — the ring's release-write publishes), each writer decrements after staging, last release returns it to the free list. Interlocked refcount on a padded word is the only cross-thread atomic the hot path pays. Chosen over Anvil epoch reclamation (phase 2 in the toolkit) precisely because it is simple and provable: the ring *is* the reference (memory-model §1's "payload outlives via owner-level sync" rule, made concrete by the count). |
 | **B7** | **Subscription registry = copy-on-write snapshot** — immutable per-publish view containing { `FlatMap<ulong, SubList, U64>` exact map + wildcard radix trie over interned subject ids }; writer lock serializes SUB/UNSUB, readers `Volatile.Read` the root word | Subscriptions are written O(1) per client action but read on *every* message — a read-mostly problem, and COW gives wait-free reads with zero locks (no concurrent map needed; Anvil's v1 FlatMap is explicitly single-threaded, DESIGN §4.5 non-goal — we honor that instead of fighting it). Rebuilding the whole trie per sub-change is O(total subs); fine to ~10⁴ subs per account. Sharding by account, and swapping to "patch + version nodes" only if a benchmark shows rebuild pain (documented risk §13). |
-| **B8** | **Subjects are interned to `ulong` ids at SUB/PUB time** — global read-mostly `FlatMap<Utf8Key, ulong>` intern table, key bytes copied into a registry-lifetime `Arena` | Routing math becomes integer (exact map probe on the id, trie over id tokens); the parser never rehashes subject strings; `Utf8Key`'s borrow contract (USAGE §10.1 caveat) is honored structurally: interned bytes live in an arena that the process never rewinds. First-seen subjects (PUB with no subs) cost one intern probe + miss — no allocation. |
+| **B8** | **Subjects are interned to numeric ids; BWP carries per-connection *aliases*, never strings, on the hot path** — `REG` binds subject→conn-scoped `u32` alias (backed by a global read-mostly `FlatMap<Utf8Key, ulong>` intern table, key bytes in a registry-lifetime `Arena`); `PUB`/`DELIVER` reference aliases | Routing math is pure integer work from wire to trie probe; subject bytes touch the server exactly once per (connection, subject). `Utf8Key`'s borrow contract (USAGE §10.1 caveat) is honored structurally: interned bytes live in an arena the process never rewinds. |
 | **B9** | **Message descriptor crossing rings is a 32-byte unmanaged struct**: `{ MsgBuf* ptr; uint subjectId; uint replyId; ushort sid; flags }` — reply subject travels as an interned id, expanded to bytes at encode time | USAGE §8.3: `T` crossing threads must be `unmanaged`. Interning both sides keeps the descriptor fixed-size and inline in the ring (Vyukov cells store `T` in place, no reclamation). |
 | **B10** | **Backpressure = connection-level, never broker-level** | `TryEnqueue` false ⇒ mark slow consumer, emit `-ERR 'Slow Consumer'`-equivalent close (NATS behavior), decrement refs for undelivered matches. There is no unbounded structure anywhere in the process: rings bounded (B4), payloads freed by refcount (B6), arenas pooled. Memory is bounded by `connections × max_pending` + in-flight, computable at startup. |
 | **B11** | **Writer wake: spin→park per worker, not per connection** | Per-connection parked threads don't scale; per-worker does. Phase (a) BCL mode: each connection has exactly one *task-based* drainer guarded by a CAS claim bit (drain-until-empty + rescan), MpMcRing needs no waiter API (memory-model §3 says non-blocking by design). Phase (b) reactor mode: `eventfd` per worker + ring poll. `SpscRing`'s existing Dekker park protocol is the written reference for the hybrid wait; the reactor gets its own memory-model section before merge (DESIGN §9.1 discipline applied to app code). |
-| **B12** | **Hand-rolled text parsing over `SimdSpan`; no `System.IO.Pipelines`, no `StreamReader`, no string allocations on the hot path** | The protocol is line-framed: `IndexOf(CRLF)` scans (SIMD), command dispatch is a length+first-4-bytes compare (PUB/SUB/MSG/HPUB share prefixes — compare the discriminator), numbers parsed by a tiny unsigned decimal kernel over `SearchValuesByte` digit sets. `BinWriter` encodes outgoing frames into the connection's write ring. Toolkit D12 says rings are the pipeline substrate — Bellows is the proof. |
+| **B12** | **Codec = Anvil-native binary framing: G2 `[NativeStruct]` fixed headers + varint/text fields, `BinReader`/`BinWriter` cursors over `ByteRing` windows; no `System.IO.Pipelines`, no reflection, no string allocs on the hot path** | Frame = `u32 len │ u16 kind │ u8 flags │ u8 reserved │ body`. Hot frames (`PUB`/`DELIVER`) decode in O(1) from generated fixed structs — no scanning at all; cold frames stream varints. The M0 NATS text parser stays in-tree as a tested reference module for a future ingest bridge (§15). Toolkit D12 says rings are the pipeline substrate — Bellows is the proof. |
 | **B13** | **GC stays out of the hot path but is not abolished**: connections and their managed state are ordinary GC objects from `ObjectPool<Conn>`; everything message-shaped is native (B6/B9) | 100k idle connections of managed state is background-GC noise; per-message GC alloc is a throughput killer. Anvil's own stance (DESIGN §5 "GC under AOT") applies: small managed footprint, off-heap data. Gate: hot-path benches show 0 B/message allocated. |
-| **B14** | **Config & INFO JSON without reflection**: CLI/env + a hand-rolled JSON *encoder* for INFO (field list is static), a tiny hand-rolled parser (or `System.Text.Json` source-gen) for CONNECT | `DisableRuntimeMarshalling` + trim-as-errors mean anything reflective dies at build. INFO is a template with ~20 known fields — 200 lines of `BinWriter`-style code beats a serializer dependency. |
+| **B14** | **No reflection anywhere: HELLO/START are typed BWP frames (G2), config is CLI/env, `/varz` gets a hand-rolled JSON *encoder* (static field list)** | `DisableRuntimeMarshalling` + trim-as-errors kill anything reflective at build. The protocol pivot (§1) removes JSON from the wire entirely — capabilities are binary fields; the only human-readable surface left is the ops endpoint. |
 | **B15** | **Stats via padded counters + periodic snapshot** (the `[Counter]` pattern from Anvil G5, replicated app-side): msgs in/out, bytes, fanout ratio, slow-consumer closes, ring saturation, p50/p99 enqueue-latency histograms (fixed-bucket, per-worker) | DESIGN §5 diagnostics rule: no logging framework, no events; cheap counters, operator-visible at `/varz`. Histograms in fixed native buckets — allocation-free by construction. |
+
+### BWP v0 sketch (normative spec lands at M1 as `docs/PROTOCOL.md`)
+
+Framing (all frames): `u32 frameLen │ u16 kind │ u8 flags │ u8 reserved │ body[frameLen-4]`.
+Strings are `u16 len │ bytes` (binary-safe); cold integers are LEB128 varints; hot headers are fixed
+G2 structs, LE. One frame == one `BinReader` cursor; readers never scan for delimiters.
+
+| Kind | Direction | Body (conceptual) | Notes |
+|---|---|---|---|
+| `HELLO` | server→client | version, caps bitmap, serverId, maxPayload, pingInterval/timeout, aliasMax | sent immediately on accept |
+| `START` | client→server | clientInfo, auth (token / user+pass), requested caps | auth-timeout applies before this |
+| `WELCOME` | server→client | connId, granted caps, heartbeat params | closes the handshake; errors via `CLOSE` |
+| `REG` | both | alias `u32`, subject bytes | binds conn-scoped alias → subject (B8); immutable while bound |
+| `SUB` | client→server | sid `u32`, subject (alias or inline), queue (alias or inline) | inline forms exist for one-shot subjects |
+| `UNSUB` | client→server | sid, maxMsgs `u32?` | NATS-style graceful tail |
+| `PUB` | client→server | subjAlias, replyAlias `u32`, flags, bodyLen, payload bytes | **fixed 12-byte header — the hot path** |
+| `MPUB` | client→server | count, entries[] | optional cap; batched publishes (v1.x) |
+| `DELIVER` | server→client | sid, subjAlias, replyAlias, flags, payload | what fan-out enqueues into `DeliverRing` |
+| `PING`/`PONG` | both | opaque `u64` | heartbeat; server enforces interval/miss |
+| `CLOSE` | both | reason `u16`, message | replaces NATS `-ERR`; slow consumer, auth fail, drain |
+
+Semantics carried from NATS (the "comparable" part): token-subject model with `*`/`>`, queue groups,
+inboxes as plain subjects for request/reply, at-most-once delivery, server stateless. Everything else
+(alias scope, caps negotiation, batching, close reasons) is BWP's own design space.
 
 ---
 
@@ -82,17 +125,17 @@ compat cost is near zero on our hot path.
            │
            │  READ PATH (inline, B3):
            │    socket bytes ─► c.readRing (ByteRing, 64 KiB)
-           │    parse frames (B12): SUB/UNSB → mutate registry (writer lock)
-           │                      PUB/MSG  → route:
-           │                        subject ─intern→ id (B8)
+           │    decode frame (B12): REG/SUB/UNSUB → mutate registry (writer lock)
+           │                      PUB  → route:        (fixed 12-byte header — decode, don't parse)
+           │                        alias ─lookup→ subjId (B8, O(1) per-connection table)
            │                        payload ─copy→ MsgBuf (B6, from pool)
-           │                        registry.match(id) (B7, lock-free)
+           │                        registry.match(subjId) (B7, lock-free)
            │                        for each matching sub:
            │                          refs++ ; sub.conn.deliverRing.TryEnqueue(desc)  (B4/B9)
            │                          (queue group: pick one member, round-robin)
            │
            │  WRITE PATH (claim bit or reactor wake, B11):
-           │    drain deliverRing ─► encode MSG/HPUB frame (BinWriter)
+           │    drain deliverRing ─► encode DELIVER frame (BinWriter + G2 header)
            │                      ─► socket write (gather / coalesced)
            │                      ─► MsgBuf.release()
            │
@@ -114,15 +157,17 @@ same copies; we're structurally parity, the win must come from the allocator/rin
 
 | Component | Built from | New code |
 |---|---|---|
-| `FrameParser` | `SimdSpan.IndexOf/IndexOfAny`, `ByteRing` two-window views | command dispatch, number kernel, header split (HPUB/MSG+) |
-| `Encoder` | `BinWriter` over write ring | MSG/PING/INFO framing, \r\n discipline |
+| `FrameCodec` (BWP) | `BinReader`/`BinWriter` cursors, G2 `[NativeStruct]` headers | frame kinds, fixed hot headers, varint cold fields, handshake state (§2 sketch → `docs/PROTOCOL.md`) |
+| `Encoder` (client-side mirror) | `BinWriter` over write ring | DELIVER/PING/HELLO framing, alias table plumbing |
+| `AliasTable` | per-connection `FlatMap<u32,SubjId>` | REG binding, inline-subject escape hatch |
 | `InternTable` | `FlatMap<Utf8Key,ulong>`, `Arena`, RwLock-stripe or lock+swap | id issuance, collision audit test |
 | `Router` | `FlatMap<ulong,SubList,U64>` + trie, COW root | trie node types (arena-backed), match iteration as ref-struct cursor, queue-group RR counters |
 | `DeliverRing` | `MpMcRing<MessageRef>` per subscription-connection | byte-weighted admission (bytes counter, PaddedLong) |
 | `MsgBuf` | `IPageAllocator` blocks, free list (tagged `LockFreeStack` shape or per-worker lists + steal) | 32-byte refcount header, Interlocked add/release, poison fill in debug |
 | `Conn` | `ObjectPool<Conn>`, `ByteRing` read, write staging | state machine (auth/limits/sids), claim-bit drainer |
 | `Server` | `System.Net.Sockets` (phase a) | accept loop, worker pool, config, lifecycle, `/varz` mini-HTTP |
-| `Bellows.Cli bench/pubsub` | server's own parser/encoder | `nats bench`-alike load tool (AOT) |
+| `Bellows.Client` | shared codec (`FrameCodec`), own `REG` alias cache | Connect/Subscribe/Publish/Request API, reconnect+re-subscribe, heartbeat — **a real product surface now (B2), not a test helper** |
+| `Bellows.Cli` | client library | `bell pub/sub/request/bench` — our `nats bench` equivalent, AOT |
 
 Everything in the right-hand column is app code. If two of these (MsgBuf, COW registry) mature well,
 they're natural Anvil phase-2 candidates — but the toolkit stays frozen for v1.
@@ -170,16 +215,18 @@ addendum for the reactor lands before merge, toolkit-style.)
 
 | Milestone | Deliverable | Gate (all must pass before next) |
 |---|---|---|
-| **M0 — Scaffold** ✅ | Standalone `bellows` repo (B1): `src/Bellows` classlib + Tests/AotSmoke/Bench projects, slnx, CI; `FrameParser` complete over all verbs incl. HPUB/HMSG header split | ✅ golden vectors + 50 k-iter mutation fuzz + 2 000-frame concatenation replay + AOT smoke executed in CI; **0 B/msg** on the parse bench. Deviation §15: parser is contiguous-span based, ring-wrap handling lands with the M1 reader loop |
-| **M1 — Loopback echo** | `SocketTransport`; CONNECT/INFO/PING/PONG; one connection PUBs → its own SUB receives; `-ERR` paths; max_payload/auth-timeout | `nats sub x` ↔ `nats bench pub` work against Bellows; leak canary green; AOT smoke |
-| **M2 — Router core** | InternTable, COW registry (exact + `*`/`>` trie), fan-out via DeliverRing + MsgBuf, UNSUB w/ counts, request/reply, queue groups (basic RR) | nats.go client conformance subset; fanout bench ≥1 M msg/s 256B loopback; conservation stress: N pubs = exactly N×matches receives, no dup |
-| **M3 — Perf gate & I/O decision** | slow-consumer policy; B5(a) vs B5(b) bake-off (same box, `nats bench` matrix); **writev/affinity spike** if (b); config + limits polish | documented benchmark table vs `gnatsd` on identical hardware; B5 decision recorded as an ADR note here |
-| **M4 — Ops surface** | `/varz`+`/healthz` mini-HTTP; stats/histograms (B15); graceful drain; log-line story; systemd unit notes | soak 12 h: RSS flat, zero LiveBlocks drift, p99 stable |
-| **M5 — Hardening & 1.0-rc** | fuzz soak (parser + wire), 10 k-connection churn stress, weak-memory review of reactor section, bench report committed, README/USAGE for the app | full CI matrix (incl. `DOTNET_EnableAvx2=0` parser paths), AOT publish ≤ ~25 MB, hot path 0 B/msg |
+| **M0 — Scaffold** ✅ | Standalone `bellows` repo (B1): `src/Bellows` classlib + Tests/AotSmoke/Bench projects, slnx, CI; a complete wire parser (NATS text) proving build/fuzz/AOT machinery end-to-end | ✅ 59 unit + 50 k-iter fuzz + executed AOT smoke; 0-alloc bench verified. Superseded protocol (§15): parser kept in-tree as reference + bridge seed |
+| **M1 — BWP spec + codec** | `docs/PROTOCOL.md` (normative v0), G2 wire structs + `FrameCodec` both directions, handshake/ping/close + close reasons, `Bellows.Client` core (connect/sub/pub over TCP), shared golden wire corpus | goldens round-trip client↔server, mutation fuzz both decode paths, AOT smoke performs a real loopback handshake |
+| **M2 — Loopback echo** | server skeleton: `SocketTransport`, listener, conn lifecycle, read/write rings, `REG/SUB/PUB/DELIVER` single-connection path; `bell pub/sub/bench` CLI | own `bell bench` round-trips; leak canary green; `CLOSE` paths tested; auth-timeout enforced |
+| **M3 — Router core** | InternTable/AliasTable, COW registry (exact + `*`/`>` trie), fan-out via DeliverRing + MsgBuf, UNSUB w/ counts, request/reply, queue groups (basic RR) | fanout ≥1 M msg/s 256 B loopback; conservation stress: N pubs = exactly N×matches receives, no dups; alias churn leak-free |
+| **M4 — Backpressure + I/O decision** | slow-consumer policy (`CLOSE` on ring saturation, B10); B5(a)-vs-(b) bake-off incl. writev/affinity spike; limits/config polish | ADR recorded here with benchmark table; aggregate ≥5 M msg/s on the winning engine; `gnatsd` measured as external reference yardstick (same box) |
+| **M5 — Ops surface** | `/varz`+`/healthz` mini-HTTP; stats/histograms (B15); graceful drain (client-visible `CLOSE`, client auto re-subscribes on reconnect); systemd/operability notes | soak 12 h: RSS flat, zero LiveBlocks drift, p99 stable |
+| **M6 — Hardening & 1.0-rc** | fuzz soak (both codecs), 10 k-connection churn stress, weak-memory review of reactor/claim-bit protocol, bench report committed, README/USAGE for server+client+CLI | full CI matrix (ISA-masked codec paths included), AOT publish, hot path 0 B/msg, JIT↔AOT interop green |
 
-Deferred to post-1.0, in order of leverage: TLS (`SslStream`, trim audit needed), `$SYS`, cluster
-hooks (§11), JetStream-lite (segmented log via `Anvil.IO.MemoryMap` — natural but a different product),
-WebSockets/MQTT.
+Deferred to post-1.0, in order of leverage: **NATS ingest bridge** (revives the retained M0 text parser —
+nats.go clients publishing into Bellows), TLS (`SslStream`, trim audit needed), `MPUB` batching cap,
+`$SYS`-style telemetry, cluster hooks (§11), JetStream-lite (segmented log via `Anvil.IO.MemoryMap` —
+natural but a different product), WebSockets/MQTT.
 
 ---
 
@@ -187,14 +234,14 @@ WebSockets/MQTT.
 
 | Metric | Target | Comparison |
 |---|---|---|
-| Pub→sub throughput, 256 B, fanout 1, loopback | ≥ 1.5 M msg/s single server | measure `gnatsd` on same box in M3 — report both |
+| Pub→sub throughput, 256 B, fanout 1, loopback | ≥ 1.5 M msg/s single server | measure `gnatsd` (its own client, as external yardstick) on same box in M4 — report both |
 | Aggregate (16 cores, 8 clients × topics) | ≥ 5 M msg/s | same |
 | End-to-end p50 / p99 (idle server) | < 50 µs / < 200 µs | loopback, isolated |
 | Hot-path GC allocation | **0 B per message** (only connection churn allocates) | `MemoryDiagnoser` + native-stats bench pair |
 | RSS @ 10 k conns × 1 k subs | bounded & predictable: Σ rings + interned keys | startup-computable upper bound (B10) |
 | Binary | single ~20–30 MB AOT executable, no runtime install | publish gate |
 
-NATS server is a very good C implementation; we will not win everywhere. The claim we defend at M3:
+NATS server is a very good C implementation; we will not win everywhere. The claim we defend at M4:
 **within 2× of gnatsd on throughput, with .NET-developer ergonomics and a smaller binary** — and we
 print the numbers even where they lose, benchmark-report style.
 
@@ -202,10 +249,14 @@ print the numbers even where they lose, benchmark-report style.
 
 ## 9. Testing strategy (inherits the toolkit playbook, adds conformance)
 
-- **Golden + fuzz parser corpus**: hand-built frame fixtures, byte-mutation fuzz against guard-region
-  builds (`GuardRegionAllocator`), all widths under ISA-masking CI (D5 story applied to the parser).
-- **Conformance**: nats.go client test-style scripts + `nats` CLI smoke in CI (install Go binary, pinned
-  version); our own `bench/pubsub` CLI speaks the same protocol (dogfoods parser+encoder).
+- **Wire corpus + fuzz**: a normative `docs/PROTOCOL.md` with a byte-exact **golden frame corpus**
+  shared by the server suite, the client suite, and the AOT smoke — one source of truth per frame
+  shape; byte-mutation fuzz against guard-region builds (`GuardRegionAllocator`) on every decode
+  path; ISA-masked CI matrix inherited from the toolkit playbook.
+- **Interop matrix**: conformance is self-referential by choice (B2), so we over-engineer it — the
+  corpus drives JIT↔JIT, JIT↔AOT, and AOT↔AOT client/server combinations in CI. A protocol test that
+  only one implementation interprets is a bug factory; the NATS text-bridge (post-1.0) would regain
+  an external checker for the legacy surface only.
 - **Conservation stress**: like `Anvil.ConcurrencyTests` — publishers × subscribers, unique stamps,
   exact-set equality; queue-group distribution χ²-style balance check; slow-consumer churn under
   saturation (expect closes, never losses-before-close or dups).
@@ -228,14 +279,15 @@ bellows/
 ├── Directory.Packages.props     # AnvilSharp.Toolkit 0.1.2, xunit, BDN — central pinning
 ├── Bellows.slnx
 ├── src/
-│   └── Bellows/
-│       ├── Bellows.csproj       # core classlib (Protocol/Routing/Transport/Runtime namespaces)
-│       ├── Protocol/            # FrameParser ✅, Encoder, InfoBuilder  (M0 ✅ / M1)
-│       ├── Routing/             # InternTable, Registry (COW), Trie, SubList          (M2)
-│       ├── Transport/           # IConnTransport, SocketTransport, EpollTransport?    (M1/M3)
-│       └── Runtime/             # Server, Conn, Worker, MsgBuf pool, Config, Stats    (M1–M4)
-├── src/Bellows.Server/          # thin exe host (Main → config → Server.RunAsync)     (M1)
-├── tools/Bellows.Cli/           # pubsub/bench load tools (AOT, dogfood codec+parser)  (M2)
+│   ├── Bellows/
+│   │   ├── Bellows.csproj       # core classlib (Protocol/Routing/Transport/Runtime namespaces)
+│   │   ├── Protocol/            # FrameParser ✅(M0, reference) → BWP FrameCodec (M1)
+│   │   ├── Routing/             # InternTable/AliasTable, Registry (COW), Trie, SubList (M3)
+│   │   ├── Transport/           # IConnTransport, SocketTransport, EpollTransport?    (M2/M4)
+│   │   └── Runtime/             # Server, Conn, Worker, MsgBuf pool, Config, Stats    (M2–M5)
+│   ├── Bellows.Client/          # client SDK: connect/sub/pub/request, reconnect      (M1)
+│   └── Bellows.Server/          # thin exe host (Main → config → Server.RunAsync)     (M2)
+├── tools/Bellows.Cli/           # `bell pub/sub/request/bench` — load tools (AOT)     (M2)
 ├── tests/
 │   ├── Bellows.Tests/           # xunit: goldens, fuzz, replay  (M0 ✅) + conformance  (M1+)
 │   └── Bellows.AotSmoke/        # PublishAot exe, executes parser hot paths           (M0 ✅)
@@ -261,11 +313,12 @@ state machine. No loop-detection logic ships in v1 — the slot is the placehold
 
 ## 12. Security posture for v1
 
-Token/user-pass auth (constant-time compare), max payload enforced pre-allocation (never trust the
-wire length as an allocation size without an upper bound first — parser rejects > max_payload),
-auth-timeout (default 1 s) closes silent pre-CONNECT sockets, per-connection byte/message rate caps
-optional, bind-address config, no reflection, no dynamic codegen. TLS deferred with a written reason
-(`SslStream` trim/AOT audit is its own milestone). DoS: bounded everything (B10) is the real answer.
+Token/user-pass auth (constant-time compare, carried in `START`), max payload enforced pre-allocation
+(never trust the wire length as an allocation size without an upper bound first — codec rejects
+> max_payload before buffering), auth-timeout (default 1 s) closes silent pre-`START` sockets,
+per-connection byte/message rate caps optional, bind-address config, no reflection, no dynamic codegen.
+TLS deferred with a written reason (`SslStream` trim/AOT audit is its own milestone). DoS: bounded
+everything (B10) is the real answer.
 
 ---
 
@@ -294,13 +347,34 @@ Approving freezes: v1 feature list (§1), decisions B1–B15, the threading owne
 bake-off gate, performance targets (§8), and non-goals (§1, §12). Implementation may refine internals
 freely; any deviation shows up here as a change note — same rule the toolkit runs on.
 
-Open questions for the product owner: name (`Bellows` OK?), whether ≥1.5 M msg/s §8 targets match
-your ambition, and whether conformance CI against the Go client ecosystem is wanted from M1 or M2.
-(Repo shape is settled: standalone repository consuming the toolkit from NuGet — B1.)
+Open questions for the product owner: name (`Bellows` OK?) and whether the §8 targets match ambition.
+**Settled:** repo shape (standalone, NuGet-consumed — B1) and protocol shape (own binary BWP,
+NATS-comparable semantics but *not* wire-compatible — B2, change note §15).
 
 ---
 
-## 15. M0 outcome notes (scaffold + parser, verified on this machine)
+## 15. Change notes
+
+### 2026-12-17 — protocol pivot (B2 superseded; milestones renumbered)
+
+Original B2 was "NATS wire protocol, byte-exact". Product direction changed: the broker should be
+**comparable to NATS, not a clone**. BWP (§2 sketch, spec lands M1) replaces wire compat.
+
+- Rationale for the flip (beyond taste): alias-based `PUB/DELIVER` headers remove all per-message
+  subject parsing from the hot path (B8 strengthened), and the frame layer finally uses the toolkit
+  surfaces a text protocol couldn't (G2 `[NativeStruct]`, varints, `BinReader` cursors).
+- Cost, owned: client SDK + bench CLI become v1 deliverables (new M1/M2), conformance becomes the
+  golden-corpus + JIT↔AOT interop problem (§9), external-ecosystem checking only returns via the
+  post-1.0 NATS ingest bridge.
+- Milestones: ops `M4→M5`, hardening `M5→M6`; the I/O bake-off moved `M3→M4` so it runs against the
+  real router instead of text-era scaffolding. §8 perf targets unchanged (aliasing makes them easier,
+  not softer).
+- M0 work is kept: `Bellows.Protocol` (text) stays in-tree, fully tested, marked **reference/bridge
+  seed** — its fuzz + replay harness is the template the BWP codec tests will copy.
+
+---
+
+## 16. M0 outcome notes (scaffold + parser, verified on this machine)
 
 Shipped: repo scaffold (props/slnx/CI), `Bellows.Protocol` — `FrameParser` (SIMD CRLF/space scans via
 `SimdSpan.IndexOf`, verb-prefix dispatch, token-count disambiguation for PUB/MSG arg shapes, strict

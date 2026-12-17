@@ -3,7 +3,9 @@ using Anvil.Simd;
 namespace Bellows.Protocol;
 
 /// <summary>
-/// Zero-allocation NATS wire-frame parser (DESIGN.md B2/B12).
+/// Zero-allocation NATS wire-frame parser. <b>Reference status</b> after the BWP protocol pivot
+/// (DESIGN.md §15): kept in-tree — fully fuzzed — as the seed for the post-1.0 NATS ingest bridge
+/// and as the harness template the BWP `FrameCodec` tests copy. Not on the v1 server hot path.
 ///
 /// The protocol is line-framed: every control line ends with CRLF and every PUB/HPUB/MSG/HMSG body
 /// is <c>length</c> bytes followed by CRLF. We scan with <see cref="SimdSpan"/> (SIMD memchr for the
