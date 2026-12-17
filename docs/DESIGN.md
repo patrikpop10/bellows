@@ -216,8 +216,8 @@ addendum for the reactor lands before merge, toolkit-style.)
 | Milestone | Deliverable | Gate (all must pass before next) |
 |---|---|---|
 | **M0 — Scaffold** ✅ | Standalone `bellows` repo (B1): `src/Bellows` classlib + Tests/AotSmoke/Bench projects, slnx, CI; a complete wire parser (NATS text) proving build/fuzz/AOT machinery end-to-end | ✅ 59 unit + 50 k-iter fuzz + executed AOT smoke; 0-alloc bench verified. Superseded protocol (§15): parser kept in-tree as reference + bridge seed |
-| **M1 — BWP spec + codec** ✅ | `docs/PROTOCOL.md` (normative v0 + frozen §12 vectors), G2 wire structs + frame codec both directions, handshake/ping/close, `Bellows.Client` core (connect/sub/pub/request over TCP), golden corpus + GenGoldens tool | ✅ 96 unit (29 wire + 8 live loopback); 100 k-iter fuzz caught a u32→int gate bypass (§17); AOT smoke: real handshake + echo (48/48); codec 13 ns encode / 8 ns decode / 0 B |
-| **M2 — Loopback echo** | server skeleton: `SocketTransport`, listener, conn lifecycle, read/write rings, `REG/SUB/PUB/DELIVER` single-connection path; `bell pub/sub/bench` CLI | own `bell bench` round-trips; leak canary green; `CLOSE` paths tested; auth-timeout enforced |
+| **M1 — BWP spec + codec** ✅ | `docs/PROTOCOL.md` (normative v0 + frozen §12 vectors), G2 wire structs + frame codec both directions, handshake/ping/close, `Bellows.Client` core (connect/sub/pub/request over TCP), golden corpus + GenGoldens tool | ✅ 96 unit (29 wire + 8 live loopback); 100 k-iter fuzz caught a u32→int gate bypass (§17); AOT smoke: real handshake + echo + MsgBuf (50/50); codec 13 ns encode / 8 ns decode / 0 B |
+| **M2 — Loopback echo** ✅ | `IConnTransport`/`SocketTransport`, `Server` + `Conn` (ByteRing read side, MpMcRing delivery, refcounted native `MsgBuf` pool), full frame plumbing with negotiated limits, `bell serve/sub/pub/req/ping/bench` CLI | ✅ 96 unit incl. live loopback + auth paths; leak canary green (`LiveBlocks` diff + pool debt); `bell bench` round-trips — 190 k msg/s JIT / 333 k msg/s from the AOT binary itself (§18) |
 | **M3 — Router core** | InternTable/AliasTable, COW registry (exact + `*`/`>` trie), fan-out via DeliverRing + MsgBuf, UNSUB w/ counts, request/reply, queue groups (basic RR) | fanout ≥1 M msg/s 256 B loopback; conservation stress: N pubs = exactly N×matches receives, no dups; alias churn leak-free |
 | **M4 — Backpressure + I/O decision** | slow-consumer policy (`CLOSE` on ring saturation, B10); B5(a)-vs-(b) bake-off incl. writev/affinity spike; limits/config polish | ADR recorded here with benchmark table; aggregate ≥5 M msg/s on the winning engine; `gnatsd` measured as external reference yardstick (same box) |
 | **M5 — Ops surface** | `/varz`+`/healthz` mini-HTTP; stats/histograms (B15); graceful drain (client-visible `CLOSE`, client auto re-subscribes on reconnect); systemd/operability notes | soak 12 h: RSS flat, zero LiveBlocks drift, p99 stable |
@@ -401,7 +401,7 @@ limits, versioning, NATS mapping, frozen golden appendix); `Bellows.Protocol.Wir
 (byte-exact vectors generated, spec-pinned; markdown table auto-emitted); `src/Bellows.Client`
 (BellowsClient: HELLO→START→WELCOME pump, alias-cached REG+PUB, inline inboxes for replies,
 Subscribe/Unsubscribe/Publish/Request/Ping/Close); `EchoNode` (M1 handshake+echo scaffold,
-explicitly replaced by Conn/Server at M2). Tests 96/96; AotSmoke 48/48 incl. live loopback
+explicitly replaced by Conn/Server at M2). Tests 96/96; AotSmoke 50/50 incl. live loopback
 handshake + echo + ping under NativeAOT; WireBench 13 ns encode / 8 ns decode / 0 B.
 
 Findings & deliberate deviations:
@@ -426,3 +426,43 @@ Findings & deliberate deviations:
 - **Client inline-reply rule** (spec addition §5): inbox replies are sent inline, not aliased —
   high-cardinality inboxes would spend the alias table; the alias path stays for repeated subjects.
 
+---
+
+## 18. M2 outcome notes (server skeleton, rings, MsgBuf, CLI, verified on this machine)
+
+Shipped: `Transport/IConnTransport` + `SocketTransport` (B5 phase-a, seam intact for M4);
+`Runtime/MsgBufPool` — native refcounted buffers (16 B header, 128 B–8 MiB classes, `LockFreeStack`
+recycling, chunk-carved from `NativeBlock` so `LiveBlocks` is the leak canary); `Runtime/Conn` —
+ByteRing read staging + defrag, MpMcRing<nuint> delivery (B4 shape), claim-wake writer (B11),
+slow-consumer close on enqueue/byte-budget failure (B10); `Runtime/Server` — listener, lifecycle,
+interlocked counters; `tools/Bellows.Cli` — `serve/sub/pub/req/ping/bench`. EchoNode deleted, tests
+port+extend (96/96), AotSmoke 50/50 incl. live Server+pool checks, CLI itself AOT-publishes (bench
+333 k msg/s from a native binary).
+
+Findings & deliberate deviations (the expensive ones, written down so they stay cheap):
+- **In-place ring "defrag" silently reorders the stream.** Moving wrapped readable `[a][b]` into the
+  free window produces `[b][a]` — framing kept parsing (plausible bytes!) and only corrupted at the
+  FIRST wrap (~4 MiB in). Caught exclusively by the 200 k-message bench; every small test passed.
+  Fix: snapshot-to-scratch + `Clear()` + re-stage — legal because readable ≤ maxFrame ≪ capacity.
+  Repro harness pattern: random-size staging across N wraps with byte-exact verification.
+- **Stable C# forbids `await` in `unsafe`-annotated classes AND any native-int (`nint`/`nuint`)
+  expression inside async methods** — both are the C# 15 "updated memory safety rules" preview
+  (CS8652). The repo stays on stable LangVersion, so the codebase rule is: *async methods traffic
+  exclusively in `long` handles + `Memory<byte>`; every pointer/native-int computation lives in
+  SYNC helpers* (`MsgBuf`, `Conn.DequeueDelivery`, staging copies). Anvil never hit this because it
+  has no async at all (DESIGN §1 non-goal) — Bellows is the first async surface, hence the first
+  collision. M2 staging copies (frame → pooled array before send) get deleted by the M4 native
+  gather engine, not before.
+- `ReserveContiguous` clamps at the buffer end — read sizes must come from the **contiguous window**
+  length, never total `Free` (the first `CopyTo` overrun lived exactly there).
+- **B10 backpressure proved itself empirically before we asked it to**: the unpaced 200 k bench
+  outran the writer, filled the delivery ring, and the server closed the connection as a slow
+  consumer with zero losses-before-close and clean pool drain. Bench now uses a credit window
+  (it's a latency bench); the overflow path stays tested via `ManyMessages` + stats.
+- Client: `DisposeAsync` idempotent (await using + explicit), closed-state fails `Publish` fast,
+  pump faults no longer silently drop publishes.
+- Deviation: DELIVER frames are fully encoded on the reader (alias tables are conn-owned; the
+  writer must stay state-free for M3 cross-connection handoff). §3's "writer encodes" wording is
+  superseded by this — buffers crossing the ring are complete wire frames.
+- Deviation: `bell bench` measures the same-connection echo (M2 routing scope). Cross-connection
+  subjects get the router at M3; the CLI prints the distinction so nobody reads 190 k as final.

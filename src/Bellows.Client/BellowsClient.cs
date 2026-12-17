@@ -36,6 +36,7 @@ public sealed class BellowsClient : IAsyncDisposable
     private byte _pingMax = 3;
     private ulong _pingCounter;
     private int _state; // 0 open, 1 closing, 2 closed
+    private int _disposeGuard;
     private string? _closeDetail;
     private Task? _pump;
 
@@ -74,7 +75,7 @@ public sealed class BellowsClient : IAsyncDisposable
     /// you must hop. Returns the sid (unique per connection while active).</summary>
     public uint Subscribe(string subject, Action<BellowsMessage> handler, string? queue = null)
     {
-        ObjectDisposedException.ThrowIf(_state == 2, this);
+        EnsureOpen();
         lock (_lock)
         {
             uint sid = _nextSid++;
@@ -107,7 +108,7 @@ public sealed class BellowsClient : IAsyncDisposable
     /// sent inline (v0 rule: they are high-cardinality, aliasing them would burn the table).</summary>
     public void Publish(string subject, ReadOnlySpan<byte> payload = default, string? replyTo = null)
     {
-        ObjectDisposedException.ThrowIf(_state == 2, this);
+        EnsureOpen();
         byte[]? replyBytes = replyTo is null ? null : Encoding.UTF8.GetBytes(replyTo);
         lock (_lock)
         {
@@ -196,6 +197,8 @@ public sealed class BellowsClient : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposeGuard, 1) != 0)
+            return; // idempotent: await using + explicit calls both safe
         Close();
         _lifetime.Cancel();
         _sock.Dispose();
@@ -412,8 +415,15 @@ public sealed class BellowsClient : IAsyncDisposable
         }
     }
 
+    private void EnsureOpen()
+    {
+        if (Volatile.Read(ref _state) != 0)
+            throw new ConnectionClosedException(_closeDetail ?? "connection closed");
+    }
+
     private void Fault(Exception e)
     {
+        Volatile.Write(ref _state, 1); // publishes after a dead pump fail fast instead of vanishing
         _welcomeTcs.TrySetException(e);
         TaskCompletionSource<bool>[] pending;
         lock (_lock)

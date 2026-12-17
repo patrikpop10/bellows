@@ -75,25 +75,27 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
     }
 }
 
-// 7. live loopback handshake + alias pub/sub echo through real sockets, under NativeAOT
+// 7. M2 server: live loopback handshake + ring-backed echo + MsgBuf accounting, under NativeAOT
 {
-    var node = new Bellows.Runtime.EchoNode();
-    await node.StartAsync();
-    await using (node)
+    var server = new Bellows.Runtime.Server(new Bellows.Runtime.ServerConfig { ServerId = "bellows-01" });
+    await server.StartAsync(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+    await using (server)
     {
         var tcs = new TaskCompletionSource<Bellows.Client.BellowsMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         await using (var client = await Bellows.Client.BellowsClient.ConnectAsync(
-            new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, node.Port),
+            new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, server.Port),
             new Bellows.Client.ClientOptions { ConnectTimeout = TimeSpan.FromSeconds(5) }))
         {
-            Check(client.Server?.ServerId == "bellows-echo-01", "AOT client handshook BWP");
+            Check(client.Server?.ServerId == "bellows-01", "AOT client handshook BWP server");
             client.Subscribe("aot.probe", m => tcs.TrySetResult(m));
             client.Publish("aot.probe", "ping-aot"u8, replyTo: "_INBOX.aot");
             var msg = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Check(msg.Payload.SequenceEqual("ping-aot"u8), "AOT echo payload");
+            Check(msg.Payload.SequenceEqual("ping-aot"u8), "AOT ring echo payload");
             Check(msg.ReplyTo == "_INBOX.aot", "AOT echo inline reply");
             Check(await client.PingAsync(), "AOT ping/pong");
         }
+        Check(server.Pool.Outstanding == 0, "AOT MsgBuf debt drained");
+        Check(server.Pool.ChunkBytes > 0, "AOT native pool active");
     }
 }
 

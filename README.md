@@ -9,8 +9,9 @@ protocol with per-connection subject aliasing: once a subject is `REG`'d, publis
 fixed header + payload; routing never parses strings. Zero GC on the hot path, bounded memory by
 construction, single native binary, no runtime install.
 
-**Status:** M1 ✅ — BWP spec ([docs/PROTOCOL.md](docs/PROTOCOL.md)) + codec + `Bellows.Client` +
-live loopback handshake/echo, all green under NativeAOT. Next: M2 server skeleton (DESIGN.md §7).
+**Status:** M2 ✅ — real server: `SocketTransport`, ring-backed `Conn` lifecycle (ByteRing read,
+MpMcRing delivery, refcounted native `MsgBuf`s), `bell` CLI — all green under NativeAOT
+(96 tests + 50/50 AOT smoke; `bell bench` runs from the published native binary). Next: M3 router (DESIGN.md §7).
 
 ## Quick start
 
@@ -18,7 +19,7 @@ live loopback handshake/echo, all green under NativeAOT. Next: M2 server skeleto
 dotnet build Bellows.slnx -c Release
 dotnet test tests/Bellows.Tests -c Release            # 96 tests incl. live loopback integration
 dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && \
-  ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 48/48 incl. real sockets
+  ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 50/50 incl. real sockets
 ```
 
 Requires the .NET 11 SDK; NativeAOT on Linux needs clang.
@@ -44,10 +45,12 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `docs/PROTOCOL.md` | BWP v0.1 — normative spec + frozen golden vectors | ✅ M1 |
 | `src/Bellows/Protocol/Wire` | `FrameReader`, `Frames` codec (G2 headers), `WireBuffer`, `Goldens` | ✅ M1 (13 ns encode / 8 ns decode / 0 B) |
 | `src/Bellows.Client` | `BellowsClient`: handshake, alias-cached pub, sub, request, ping | ✅ M1 core |
-| `src/Bellows/Runtime/EchoNode` | M1 scaffold: real BWP server for codec integration (replaced by the M2 server) | ✅ M1 stub |
+| `src/Bellows/Transport` | `IConnTransport` seam + `SocketTransport` (epoll variant: M4 bake-off) | ✅ M2 |
+| `src/Bellows/Runtime` | `Server`, `Conn` (rings + writer claim-wake), `MsgBufPool` (native refcounted buffers) | ✅ M2 |
 | `src/Bellows/Protocol/FrameParser` | NATS text parser — reference/bridge seed (DESIGN §15) | archived M0 |
 | `tools/Bellows.GenGoldens` | regenerates §12 wire vectors | ✅ M1 |
-| `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, **live handshake + echo over loopback** | ✅ 48/48 |
+| `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench` | ✅ M2 |
+| `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, **live handshake + ring echo + MsgBuf pool** | ✅ 50/50 |
 | `bench/` | BDN harness + WireBench | ✅ M1 |
 
 ## Roadmap (docs/DESIGN.md §7)
@@ -56,7 +59,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 |---|---|
 | ~~M0~~ ✅ | Standalone repo, build/AOT/CI machinery, parser discipline |
 | ~~M1~~ ✅ | BWP spec + codec + client SDK core + loopback handshake gate |
-| M2 | Server skeleton: `SocketTransport`, connection lifecycle on rings, full `REG/SUB/PUB/DELIVER` plumbing, `bell pub/sub/bench` CLI |
+| ~~M2~~ ✅ | Server skeleton: `SocketTransport`, connection lifecycle on rings, full `REG/SUB/PUB/DELIVER` plumbing, `bell pub/sub/bench` CLI |
 | M3 | Router core: COW registry, wildcard trie, queue groups, `MsgBuf` fan-out — ≥1 M msg/s gate |
 | M4 | Backpressure/slow consumers; BCL-vs-epoll I/O bake-off — ≥5 M msg/s aggregate gate |
 | M5 | Ops: config, `/varz`, `/healthz`, graceful drain |

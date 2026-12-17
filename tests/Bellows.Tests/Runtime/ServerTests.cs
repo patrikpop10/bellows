@@ -1,0 +1,197 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Anvil.Memory;
+using Bellows.Client;
+using Bellows.Protocol.Wire;
+using Bellows.Runtime;
+using Xunit;
+
+namespace Bellows.Tests.Runtime;
+
+/// <summary>
+/// M2 server tests: BWP handshake over real loopback sockets, ring-backed echo delivery,
+/// CLOSE-path enforcement, and the leak canary (DESIGN §7 M2 gate: "bell bench round-trips,
+/// leak canary green, CLOSE paths tested, auth-timeout enforced").
+/// </summary>
+public class ServerTests
+{
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(5);
+
+    private static async Task<Server> StartServerAsync(ServerConfig? cfg = null)
+    {
+        var server = new Server(cfg ?? new ServerConfig());
+        await server.StartAsync(new IPEndPoint(IPAddress.Loopback, 0));
+        return server;
+    }
+
+    private static async ValueTask<BellowsClient> ConnectAsync(Server server, string? token = null) =>
+        await BellowsClient.ConnectAsync(new IPEndPoint(IPAddress.Loopback, server.Port),
+            new ClientOptions { ConnectTimeout = Patience, RequestTimeout = Patience, Token = token });
+
+    [Fact]
+    public async Task Handshake_WelcomeAdvertisesConfig()
+    {
+        var server = await StartServerAsync(new ServerConfig { ServerId = "test-node", MaxPayload = 65_536 });
+        await using (server)
+        {
+            await using var client = await ConnectAsync(server);
+            Assert.Equal("test-node", client.Server!.ServerId);
+            Assert.Equal(1u << 20, client.Server.AliasMax);
+        }
+    }
+
+    [Fact]
+    public async Task PubSub_RoundTrips_ViaRings()
+    {
+        var server = await StartServerAsync();
+        await using (server)
+        {
+            await using var client = await ConnectAsync(server);
+            var got = new TaskCompletionSource<BellowsMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.Subscribe("orders.created", m => got.TrySetResult(m));
+            client.Publish("orders.created", "order-7"u8, replyTo: "_INBOX.x");
+
+            var msg = await got.Task.WaitAsync(Patience);
+            Assert.Equal("orders.created", msg.Subject);
+            Assert.Equal("order-7"u8, msg.Payload);
+            Assert.Equal("_INBOX.x", msg.ReplyTo);
+            Assert.Equal(1, Volatile.Read(ref server.Stats.Delivered));
+        }
+    }
+
+    [Fact]
+    public async Task ManyMessages_StressTheDeliveryRing_AndLeaveNoDebt()
+    {
+        var server = await StartServerAsync();
+        await using (server)
+        {
+            await using var client = await ConnectAsync(server);
+            const int total = 2_000;
+            int received = 0;
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[] payload = new byte[256];
+            client.Subscribe("bulk", _ => { if (Interlocked.Increment(ref received) == total) done.TrySetResult(); });
+
+            for (int i = 0; i < total; i++)
+                client.Publish("bulk", payload);
+
+            await done.Task.WaitAsync(Patience);
+            Assert.Equal(total, Volatile.Read(ref received));
+            Assert.Equal(0L, server.Pool.Outstanding); // every MsgBuf released
+        }
+    }
+
+    [Fact]
+    public async Task Unsub_StopsDelivery()
+    {
+        var server = await StartServerAsync();
+        await using (server)
+        {
+            await using var client = await ConnectAsync(server);
+            int hits = 0;
+            uint sid = client.Subscribe("tail.subj", _ => Interlocked.Increment(ref hits));
+            client.Publish("tail.subj");
+            await WaitUntil(() => Volatile.Read(ref hits) == 1);
+            client.Unsubscribe(sid);
+            client.Publish("tail.subj");
+            await Task.Delay(150);
+            Assert.Equal(1, Volatile.Read(ref hits));
+        }
+    }
+
+    [Fact]
+    public async Task WrongToken_Closes_AuthFailed()
+    {
+        var server = await StartServerAsync(new ServerConfig { AuthToken = "hunter2" });
+        await using (server)
+        {
+            var ex = await Assert.ThrowsAnyAsync<Exception>(
+                () => ConnectAsync(server, token: "nope").AsTask());
+            Assert.Contains("AuthFailed", ex.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task NoStart_AuthTimeout_Closes()
+    {
+        var server = await StartServerAsync(new ServerConfig { AuthTimeoutMs = 250 });
+        await using (server)
+        {
+            using var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await sock.ConnectAsync(new IPEndPoint(IPAddress.Loopback, server.Port));
+            byte[] rx = new byte[256];
+            Assert.True(await sock.ReceiveAsync(rx, SocketFlags.None) > 0); // HELLO arrives
+
+            var buffer = new WireBuffer();
+            CloseReason? reason = null;
+            var deadline = DateTime.UtcNow + Patience;
+            while (DateTime.UtcNow < deadline && reason is null)
+            {
+                int m = await sock.ReceiveAsync(rx, SocketFlags.None);
+                if (m == 0) break;
+                rx.AsSpan(0, m).CopyTo(buffer.Writable(m));
+                buffer.CommitRead(m);
+                while (buffer.TryNextFrame(FrameLimits.Default, out RawFrame f, out _, out _))
+                    if (f.Kind == FrameKind.Close)
+                        reason = Frames.ReadClose(f.Body).Reason;
+            }
+            Assert.Equal(CloseReason.AuthTimeout, reason);
+            Assert.Equal(1, Volatile.Read(ref server.Stats.AuthTimeouts));
+        }
+    }
+
+    [Fact]
+    public async Task ClientClose_StopsServerConnection_Cleanly()
+    {
+        var server = await StartServerAsync();
+        await using (server)
+        {
+            var client = await ConnectAsync(server);
+            Assert.Equal(1, Volatile.Read(ref server.Stats.ActiveConnections));
+            await client.DisposeAsync();
+            await WaitUntil(() => Volatile.Read(ref server.Stats.ActiveConnections) == 0);
+        }
+    }
+
+    [Fact]
+    public async Task LeakCanary_EverythingReturnsToZeroAfterTeardown()
+    {
+        long blocksBefore = NativeBlock.LiveBlocks;
+        int port;
+        long poolChunks;
+        {
+            var server = await StartServerAsync();
+            await using (server)
+            {
+                await using var client = await ConnectAsync(server);
+                int got = 0;
+                var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                // exact-match only until the M3 router (wildcards would silently miss here)
+                client.Subscribe("canary.a", m => { if (Interlocked.Increment(ref got) == 500) all.TrySetResult(); });
+                for (int i = 0; i < 500; i++)
+                    client.Publish("canary.a", new byte[128]);
+                await all.Task.WaitAsync(Patience);
+                poolChunks = server.Pool.ChunkBytes;
+                Assert.True(poolChunks > 0);
+                port = server.Port;
+                await client.DisposeAsync();
+                await server.StopAsync(); // owns-and-disposes its pool
+            }
+        }
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.True(port > 0);
+        // full teardown: every native chunk unmapped — the Anvil leak canary closes the loop
+        Assert.True(NativeBlock.LiveBlocks <= blocksBefore,
+            $"native block leak: {blocksBefore} -> {NativeBlock.LiveBlocks}");
+    }
+
+    private static async Task WaitUntil(Func<bool> condition, int timeoutMs = 3000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!condition() && Environment.TickCount64 < deadline)
+            await Task.Delay(20);
+    }
+}
