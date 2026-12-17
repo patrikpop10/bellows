@@ -6,8 +6,20 @@ using Bellows.Transport;
 namespace Bellows.Runtime;
 
 /// <summary>Server configuration (CLI/config-file story lands at M5; these are the v0 knobs).</summary>
+public enum ServerEngine
+{
+    /// <summary>Phase (a): BCL async sockets, threadpool-per-conn tasks (DESIGN.md B5).</summary>
+    BclAsync = 0,
+    /// <summary>Phase (b): epoll/eventfd reactor, writev gather, no staging copies (M4 spike).</summary>
+    EpollReactor = 1,
+}
+
 public sealed record ServerConfig
 {
+    public ServerEngine Engine { get; init; } = ServerEngine.BclAsync;
+    /// <summary>Reactor workers; 0 = auto (min(8, cores)).</summary>
+    public int WorkerCount { get; init; }
+    public bool PinWorkers { get; init; }
     public int Port { get; init; } = 4222;
     public string ServerId { get; init; } = "bellows-01";
     public int MaxPayload { get; init; } = Bwp.DefaultMaxPayload;
@@ -24,20 +36,6 @@ public sealed record ServerConfig
     public Caps Caps { get; init; } = Caps.None;
 }
 
-/// <summary>Interlocked counters (DESIGN.md B15) — read with Volatile/`Snapshot`, never torn.</summary>
-public sealed class ServerStats
-{
-    public long ConnectionsAccepted;
-    public long ActiveConnections;
-    public long Publishes;
-    public long Delivered;
-    public long Subscriptions;
-    public long BytesIn;
-    public long BytesOut;
-    public long SlowConsumerCloses;
-    public long ProtocolErrorCloses;
-    public long AuthTimeouts;
-}
 
 /// <summary>
 /// The Bellows server (M2 skeleton, DESIGN.md §7): TCP listener → per-connection <see cref="Conn"/>
@@ -57,6 +55,9 @@ public sealed class Server : IAsyncDisposable
     public ServerStats Stats { get; } = new();
     public int LiveSubscriptions => Router?.ActiveSubscriptions ?? 0;
 
+    /// <summary>Reactor introspection for the bake-off; empty for BCL engine.</summary>
+    public string ReactorDump() => _reactor?.DumpStates() ?? "";
+
     /// <summary>Ops/test probe: true when a publish on this subject would currently deliver.
     /// Lets clients/tests confirm subscription registration without a wire-level SUB ack.</summary>
     public bool HasMatchingSubscriptions(string subject) =>
@@ -66,6 +67,8 @@ public sealed class Server : IAsyncDisposable
     internal FrameLimits Limits { get; }
     internal Routing.Router Router { get; private set; } = null!;
     private Task? _sweeper;
+    private Bellows.Transport.ReactorServer? _reactor;
+    internal volatile bool StoppingRequested;
 
     public int Port { get; private set; }
 
@@ -79,10 +82,20 @@ public sealed class Server : IAsyncDisposable
 
     public Task StartAsync(IPEndPoint? bind = null)
     {
+        Router = new Routing.Router(this);
+        if (Config.Engine == ServerEngine.EpollReactor)
+        {
+            if (!Anvil.Interop.Os.IsLinux)
+                throw new PlatformNotSupportedException("EpollReactor engine is Linux-only (B5b spike)");
+            int workers = Config.WorkerCount > 0 ? Config.WorkerCount : Math.Min(8, Environment.ProcessorCount);
+            _reactor = new Bellows.Transport.ReactorServer(this, workers);
+            _reactor.Start(bind ?? new IPEndPoint(IPAddress.Loopback, Config.Port));
+            Port = _reactor.Port;
+            return Task.CompletedTask;
+        }
         _listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         _listener.Bind(bind ?? new IPEndPoint(IPAddress.Loopback, Config.Port));
         _listener.Listen(512);
-        Router = new Routing.Router(this);
         Port = ((IPEndPoint)_listener.LocalEndPoint!).Port;
         _acceptLoop = AcceptLoopAsync(_cts.Token);
         _sweeper = SweepLoopAsync(_cts.Token);
@@ -135,6 +148,18 @@ public sealed class Server : IAsyncDisposable
     /// conns with SHUTDOWN, bounded join, then release the pool.</summary>
     public async Task StopAsync()
     {
+        StoppingRequested = true;
+        if (_reactor is not null)
+        {
+            _reactor.Stop();
+            _reactor.Dispose();
+            _reactor = null;
+            Router.DisposeRetired();
+            Router.Dispose();
+            if (_ownsPool)
+                Pool.Dispose();
+            return;
+        }
         _cts.Cancel();
         _listener?.Dispose();
         try

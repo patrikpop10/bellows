@@ -14,6 +14,11 @@ if (args.Length == 0)
     return 2;
 }
 
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+    Console.Error.WriteLine($"[unhandled] {e.ExceptionObject}");
+TaskScheduler.UnobservedTaskException += (_, e) =>
+    Console.Error.WriteLine($"[unobserved] {e.Exception.GetType().Name}: {e.Exception.Message}");
+
 string cmd = args[0];
 var opts = ParseFlags(args[1..]);
 
@@ -84,6 +89,9 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
         Port = o.TryGetValue("port", out string? port) && port is not null ? int.Parse(port) : 4222,
         AuthToken = o.GetValueOrDefault("token"),
         ServerId = o.GetValueOrDefault("id") ?? Environment.MachineName,
+        Engine = o.GetValueOrDefault("engine") == "epoll" ? ServerEngine.EpollReactor : ServerEngine.BclAsync,
+        WorkerCount = o.TryGetValue("workers", out string? wc) && wc is not null ? int.Parse(wc) : 0,
+        PinWorkers = o.ContainsKey("pin"),
     };
     if (o.TryGetValue("max-payload", out string? mp) && mp is not null)
         cfg = cfg with { MaxPayload = int.Parse(mp) };
@@ -166,25 +174,37 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
     int size = o.TryGetValue("size", out string? s) && s is not null ? int.Parse(s) : 128;
     int subConns = o.TryGetValue("sub-conns", out string? sc) && sc is not null ? int.Parse(sc) : 1;
     int pubConns = o.TryGetValue("pub-conns", out string? pc) && pc is not null ? int.Parse(pc) : 1;
+    bool ingestOnly = subConns == 0; // ingest ceiling: no subs, no pacing, pure PUB absorption
     Server? embedded = null;
     IPEndPoint ep = Endpoint(o);
 
     if (o.ContainsKey("embedded") || ep.Port == 0)
     {
-        embedded = new Server(new ServerConfig { ServerId = "bell-bench-embedded" });
+        embedded = new Server(new ServerConfig
+        {
+            ServerId = "bell-bench-embedded",
+            Engine = o.GetValueOrDefault("engine") == "epoll" ? ServerEngine.EpollReactor : ServerEngine.BclAsync,
+            WorkerCount = o.TryGetValue("workers", out string? wc2) && wc2 is not null ? int.Parse(wc2) : 0,
+            PinWorkers = o.ContainsKey("pin"),
+        });
         await embedded.StartAsync(new IPEndPoint(IPAddress.Loopback, 0));
         ep = new IPEndPoint(IPAddress.Loopback, embedded.Port);
         Console.WriteLine("bench: embedded server");
     }
 
-    const string subject = "bench.rt";
+    string subject = o.GetValueOrDefault("subject") is { Length: > 0 } subj ? subj : "bench.rt";
     long[] sendTicks = new long[msgs];
     var latencies = new double[msgs];
     int received = 0;
+    int sentCount = 0;
+    var perConn = new int[subConns == 0 ? 1 : subConns];
     int totalExpected = msgs * subConns;
     var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     int exit = 1;
 
+    // the bench co-hosts client pumps on the thread pool: give them room, or spin-pacing
+    // publishers starve the very pumps that would unblock them (M4 postmortem)
+    System.Threading.ThreadPool.SetMinThreads(128, 128);
     // subscriber connections: N=1 shares the publisher conn (echo mode); N>1 uses dedicated conns
     var subClients = new List<BellowsClient>(subConns);
     try
@@ -202,51 +222,70 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                     subClients.Add(sc2);
                 }
             }
-            foreach (var sc2 in subClients)
+            if (!ingestOnly)
             {
-                var local = sc2;
-                long[] localTicks = sendTicks;
-                int cIdx = subClients.IndexOf(local);
-                local.Subscribe(subject, msg =>
+                // raw zero-alloc lane: handlers run on the client pump without any delivery copies
+                for (int cIdx = 0; cIdx < subClients.Count; cIdx++)
                 {
-                    int idx = UnsafeReadIndex(msg.Payload);
-                    if (idx >= 0 && idx < msgs)
+                    var local = subClients[cIdx];
+                    int ci = cIdx;
+                    local.OnRawDelivery = payload =>
                     {
-                        if (cIdx == 0)
-                            latencies[idx] = (Stopwatch.GetTimestamp() - localTicks[idx]) * 1000.0 / Stopwatch.Frequency;
+                        if (ci < perConn.Length)
+                            Interlocked.Increment(ref perConn[ci]);
+                        int idx = UnsafeReadIndex(payload);
+                        if (idx >= 0 && idx < msgs)
+                        {
+                            if (ci == 0)
+                                latencies[idx] = (Stopwatch.GetTimestamp() - sendTicks[idx]) * 1000.0 / Stopwatch.Frequency;
+                        }
                         if (Interlocked.Increment(ref received) == totalExpected)
                             all.TrySetResult();
-                    }
-                });
+                    };
+                    local.SubscribeRaw(subject);
+                }
             }
 
             // §6: no SUB ack on the wire — wait until routing actually sees the subscriptions
-            if (embedded is not null)
+            if (embedded is not null && !ingestOnly)
             {
-                var readyDeadline = Environment.TickCount64 + 10_000;
-                while (!embedded.HasMatchingSubscriptions(subject) && Environment.TickCount64 < readyDeadline)
+                    var readyDeadline = Environment.TickCount64 + 10_000;
+                while (!ingestOnly && !embedded.HasMatchingSubscriptions(subject) && Environment.TickCount64 < readyDeadline)
                     await Task.Delay(5);
             }
 
             byte[][] payloads = new byte[msgs][];
             var sw = Stopwatch.StartNew();
+            var tickCts = new CancellationTokenSource();
+            _ = Task.Run(async () =>
+            {
+                while (!tickCts.IsCancellationRequested)
+                {
+                    try { await Task.Delay(2000, tickCts.Token); } catch { return; }
+                    if (embedded is not null)
+                        Console.Error.WriteLine($"[t {sw.ElapsedMilliseconds / 1000:0}s] recv={Volatile.Read(ref received)}/{totalExpected} delivered={embedded.Stats.Delivered} out={embedded.Pool.Outstanding} subs={embedded.LiveSubscriptions}\n{embedded.ReactorDump()}");
+                }
+            });
             const int inflightWindow = 1024; // credit flow: pace producers to the writer's drain rate
             // parallel publishers round-robin the index space; each conn pipelining independently
-            var pubTasks = new List<Task>();
+            var pubThreads = new List<Thread>();
             int nextIdx = 0;
             var extraPubs = new List<BellowsClient>();
             for (int px = 1; px < pubConns; px++)
                 extraPubs.Add(await BellowsClient.ConnectAsync(ep, new ClientOptions()));
-            void PaceOrFail(int i)
+            void PaceOrFail()
             {
-                var spinDeadline = Environment.TickCount64 + 30_000;
-                while (Volatile.Read(ref received) + inflightWindow * subConns <= i * subConns)
+                var spinDeadline = Environment.TickCount64 + 3000;
+                // bound in-flight ACTUAL publishes (not pre-fetched indices — 16 publishers
+                // racing a shared counter could all wait past the window: self-deadlock)
+                while (Volatile.Read(ref received) + inflightWindow * subConns < Volatile.Read(ref sentCount) * subConns)
                 {
                     if (Environment.TickCount64 > spinDeadline)
                     {
-                        Console.Error.WriteLine($"stalled at i={i} received={Volatile.Read(ref received)}/{totalExpected}");
+                        Console.Error.WriteLine($"stalled at sent={Volatile.Read(ref sentCount)} received={Volatile.Read(ref received)}/{totalExpected} perConn=[{string.Join(",", perConn)}]");
                         if (embedded is not null)
                             Console.Error.WriteLine($"server: delivered={embedded.Stats.Delivered} active={embedded.Stats.ActiveConnections} slow={embedded.Stats.SlowConsumerCloses} perr={embedded.Stats.ProtocolErrorCloses} outstanding={embedded.Pool.Outstanding} subs={embedded.LiveSubscriptions}");
+                            Console.Error.WriteLine(embedded?.ReactorDump() ?? "");
                         Environment.Exit(3);
                     }
                     Thread.SpinWait(32);
@@ -263,18 +302,20 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                     EncodeIndex(p, i);
                     payloads[i] = p;
                     sendTicks[i] = Stopwatch.GetTimestamp();
-                    pub.Publish(subject, p);
-                    PaceOrFail(i);
+                    pub.PublishBatched(subject, p);
+                    Interlocked.Increment(ref sentCount);
+                    if ((i & 63) == 63) pub.Flush(); // amortize syscalls across the batched client
+                    if (!ingestOnly) PaceOrFail();
                 }
             }
-            // fan publishers across connections (chunks of msgs/pubConns each)
+            // Fan publishers across DEDICATED threads — never the thread pool: pool threads busy
+            // here starve the subscriber pumps in this same process (uniform-freeze deadlock).
             int chunks = msgs / pubConns;
-            for (int w = 0; w < pubConns - 1; w++)
+            foreach (var worker in extraPubs)
             {
-                var worker = extraPubs[w];
-                pubTasks.Add(Task.Run(() =>
+                var t = new Thread(() =>
                 {
-                    for (int k = 0; k < chunks; k++)
+                    while (true)
                     {
                         int i = Interlocked.Increment(ref nextIdx) - 1;
                         if (i >= msgs) break;
@@ -282,16 +323,34 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                         EncodeIndex(p, i);
                         payloads[i] = p;
                         sendTicks[i] = Stopwatch.GetTimestamp();
-                        worker.Publish(subject, p);
-                        PaceOrFail(i); // workers paced identically — no unpaced overflow storms
+                        worker.PublishBatched(subject, p);
+                        if ((i & 63) == 63) worker.Flush();
+                        if (!ingestOnly) PaceOrFail();
                     }
-                }));
+                    worker.Flush();
+                }) { IsBackground = true };
+                t.Start();
+                pubThreads.Add(t);
             }
             MainPublisherLoop(); // main thread takes the remainder (and pacing)
-            await Task.WhenAll(pubTasks);
+            pub.Flush();
+            foreach (var t in pubThreads) t.Join();
             long publishDoneMs = sw.ElapsedMilliseconds;
 
-            await all.Task.WaitAsync(TimeSpan.FromSeconds(60));
+            if (ingestOnly)
+            {
+                await Task.Delay(300); // let server drain in-flight
+                long ingMs = Math.Max(1, sw.ElapsedMilliseconds);
+                Console.WriteLine($"""
+                    bench: INGEST-ONLY {msgs} msgs x {size}B over {pubConns} pub conns (no subscriptions)
+                      wall         : {ingMs} ms ({msgs / (double)ingMs * 1000:N0} msg/s absorbed)
+                      bytes        : {(embedded is not null ? $"{embedded.Stats.BytesIn / 1024 / 1024} MiB in ({msgs * (double)size / Math.Max(1, ingMs) / 1024 * 1000 / 1024:N0} MiB/s payload)" : "")}
+                    """);
+                return 0;
+            }
+
+            try { await all.Task.WaitAsync(TimeSpan.FromSeconds(60)); }
+            finally { tickCts.Cancel(); }
             long totalMs = sw.ElapsedMilliseconds;
 
             Array.Sort(latencies);

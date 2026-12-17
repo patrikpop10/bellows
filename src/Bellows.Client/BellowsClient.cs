@@ -20,9 +20,15 @@ public sealed class BellowsClient : IAsyncDisposable
     private readonly object _lock = new();
     private readonly WireBuffer _rx = new();
     private readonly byte[] _readBuf = new byte[16 * 1024];
+    private byte[] _pend = new byte[64 * 1024];   // publish staging: coalesces frames per Send
+    private int _pendLen;
     private readonly Dictionary<string, uint> _subjectAliases = [];          // client-side REG space
     private readonly Dictionary<uint, string> _serverAliases = [];           // server-side REG space
     private readonly Dictionary<uint, (Action<BellowsMessage> Handler, string Subject)> _subs = [];
+    private readonly HashSet<uint> _rawSids = [];
+
+    /// <summary>Sink for SubscribeRaw deliveries.</summary>
+    public Action<ReadOnlySpan<byte>>? OnRawDelivery { get; set; }
     private readonly Dictionary<ulong, TaskCompletionSource<bool>> _pongs = [];
     private readonly TaskCompletionSource<ServerInfo> _welcomeTcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -41,6 +47,7 @@ public sealed class BellowsClient : IAsyncDisposable
     private Task? _pump;
 
     public ServerInfo? Server { get; private set; }
+
 
     private BellowsClient(Socket sock, ClientOptions opts)
     {
@@ -73,11 +80,35 @@ public sealed class BellowsClient : IAsyncDisposable
 
     /// <summary>Register a subscription; handler runs on the pump thread — copy/queue inside if
     /// you must hop. Returns the sid (unique per connection while active).</summary>
+    /// <summary>Zero-allocation delivery lane: callback receives the payload view directly
+    /// (valid only during the call). For load tools & hot consumers.</summary>
+    public uint SubscribeRaw(string subject, string? queue = null)
+    {
+        EnsureOpen();
+        lock (_lock)
+        {
+            FlushPendingLocked();
+            uint sid = _nextSid++;
+            _subs[sid] = (_ => { }, subject);
+            _rawSids.Add(sid);
+            uint subjAlias = EnsureAliasLocked(subject);
+            uint queueAlias = queue is null ? 0 : EnsureAliasLocked(queue);
+            byte[] buf = new byte[Bwp.FrameHeaderSize + SubFixed.WireSize];
+            var w = new BinWriter(buf);
+            Frames.WriteSub(ref w, sid, SubjectRef.OfAlias(subjAlias),
+                queue is null ? SubjectRef.None : SubjectRef.OfAlias(queueAlias));
+            SendLocked(buf, w.Position);
+            return sid;
+        }
+    }
+
+
     public uint Subscribe(string subject, Action<BellowsMessage> handler, string? queue = null)
     {
         EnsureOpen();
         lock (_lock)
         {
+            FlushPendingLocked(); // FIFO: any queued publishes precede this SUB
             uint sid = _nextSid++;
             uint subjAlias = EnsureAliasLocked(subject);
             uint queueAlias = queue is null ? 0 : EnsureAliasLocked(queue);
@@ -97,6 +128,7 @@ public sealed class BellowsClient : IAsyncDisposable
     {
         lock (_lock)
         {
+            FlushPendingLocked();
             if (maxMsgs == 0)
                 _subs.Remove(sid);
             byte[] buf = new byte[Bwp.FrameHeaderSize + UnsubFixed.WireSize];
@@ -109,7 +141,17 @@ public sealed class BellowsClient : IAsyncDisposable
     /// <summary>Alias hot path: subject goes through the per-connection REG table (cached —
     /// repeated publishes cost zero string work beyond the dictionary hit). Reply inboxes are
     /// sent inline (v0 rule: they are high-cardinality, aliasing them would burn the table).</summary>
+    /// <summary>Fire-and-forget publish; reaches the socket before this call returns
+    /// (NATS-style client semantics — no hidden buffering surprises).</summary>
     public void Publish(string subject, ReadOnlySpan<byte> payload = default, string? replyTo = null)
+        => PublishCore(subject, payload, replyTo, flushNow: true);
+
+    /// <summary>Stages the frame in the connection's 64 KiB pending buffer; call Flush() to
+    /// ship. For throughput loops — amortizes one Send per batch instead of per message.</summary>
+    public void PublishBatched(string subject, ReadOnlySpan<byte> payload = default, string? replyTo = null)
+        => PublishCore(subject, payload, replyTo, flushNow: false);
+
+    private void PublishCore(string subject, ReadOnlySpan<byte> payload, string? replyTo, bool flushNow)
     {
         EnsureOpen();
         byte[]? replyBytes = replyTo is null ? null : Encoding.UTF8.GetBytes(replyTo);
@@ -118,18 +160,62 @@ public sealed class BellowsClient : IAsyncDisposable
             uint subjAlias = EnsureAliasLocked(subject);
             int size = Bwp.FrameHeaderSize + PubFixed.WireSize
                        + (replyBytes is null ? 0 : 2 + replyBytes.Length) + payload.Length;
-            byte[] buf = ArrayPool<byte>.Shared.Rent(size);
-            try
+            if (_pendLen + size > _pend.Length)
+                FlushPendingLocked();
+            if (size > _pend.Length)
             {
-                var w = new BinWriter(buf.AsSpan(0, size));
-                Frames.WritePub(ref w, SubjectRef.OfAlias(subjAlias),
-                    replyBytes is null ? SubjectRef.None : SubjectRef.OfInline(replyBytes), payload);
-                SendLocked(buf, w.Position);
+                // single frame larger than the staging buffer: direct send (still ordered)
+                byte[] big = ArrayPool<byte>.Shared.Rent(size);
+                try
+                {
+                    var bw = new BinWriter(big.AsSpan(0, size));
+                    Frames.WritePub(ref bw, SubjectRef.OfAlias(subjAlias),
+                        replyBytes is null ? SubjectRef.None : SubjectRef.OfInline(replyBytes), payload);
+                    SendRawLocked(big, (int)bw.Position);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(big, clearArray: false);
+                }
+                return;
             }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buf, clearArray: false);
-            }
+            var w = new BinWriter(_pend.AsSpan(_pendLen, size));
+            Frames.WritePub(ref w, SubjectRef.OfAlias(subjAlias),
+                replyBytes is null ? SubjectRef.None : SubjectRef.OfInline(replyBytes), payload);
+            _pendLen += (int)w.Position;
+            if (flushNow)
+                FlushPendingLocked();
+        }
+    }
+
+    /// <summary>Ship staged publishes to the socket. Ordering: everything previously published
+    /// (and any earlier control frame) is already flushed by then.</summary>
+    public void Flush()
+    {
+        lock (_lock)
+            FlushPendingLocked();
+    }
+
+    private void FlushPendingLocked()
+    {
+        if (_pendLen == 0)
+            return;
+        int len = _pendLen;
+        _pendLen = 0; // reset first: SendRaw may throw; frames are dropped on a dead connection anyway
+        SendRawLocked(_pend, len);
+    }
+
+    private void SendRawLocked(byte[] buf, int length)
+    {
+        if (_state != 0)
+            return;
+        try
+        {
+            _sock.Send(buf.AsSpan(0, length), SocketFlags.None);
+        }
+        catch (SocketException)
+        {
+            _state = 1; // pump surfaces the close
         }
     }
 
@@ -147,6 +233,7 @@ public sealed class BellowsClient : IAsyncDisposable
         try
         {
             Publish(subject, copy);
+            Flush();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(_opts.RequestTimeout);
             return await tcs.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
@@ -189,6 +276,7 @@ public sealed class BellowsClient : IAsyncDisposable
         {
             if (_state != 0)
                 return;
+            FlushPendingLocked(); // staged publishes must precede the CLOSE frame
             _state = 1;
             byte[] msg = Encoding.UTF8.GetBytes(message);
             byte[] buf = new byte[Bwp.FrameHeaderSize + CloseFixed.WireSize + 2 + msg.Length];
@@ -262,6 +350,13 @@ public sealed class BellowsClient : IAsyncDisposable
         {
             Fault(we);
         }
+#if BELL_TRACE_NOTIFY
+        catch (Exception we2)
+        {
+            Console.Error.WriteLine($"[pump] FAULT: {we2.GetType().Name}: {we2.Message}");
+            Fault(we2);
+        }
+#endif
     }
 
     private void HandleFrame(RawFrame f)
@@ -297,6 +392,11 @@ public sealed class BellowsClient : IAsyncDisposable
             case FrameKind.Deliver:
             {
                 DeliverView d = Frames.ReadDeliver(f.Body);
+                if (_rawSids.Contains(d.Sid))
+                {
+                    try { OnRawDelivery?.Invoke(d.Payload); } catch { }
+                    return; // raw lane: no allocations
+                }
                 Action<BellowsMessage> handler;
                 string recSubject;
                 string? bound = null;
@@ -408,6 +508,12 @@ public sealed class BellowsClient : IAsyncDisposable
     {
         if (_state != 0)
             return;
+        if (_pendLen != 0)
+        {
+            int len = _pendLen;
+            _pendLen = 0;
+            try { _sock.Send(_pend.AsSpan(0, len), SocketFlags.None); } catch (SocketException) { _state = 1; return; }
+        }
         try
         {
             _sock.Send(frame.AsSpan(0, (int)written), SocketFlags.None);

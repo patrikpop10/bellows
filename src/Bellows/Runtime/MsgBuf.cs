@@ -26,12 +26,23 @@ namespace Bellows.Runtime;
 public sealed unsafe class MsgBufPool : IDisposable
 {
     internal const int HeaderBytes = 16;
+    private const uint Magic = 0x5A77A6C3; // pool debug canary stored in the unused len slot pre-publish
     internal const int MinClassBits = 7;   // 128 B class incl. header
     internal const int MaxClassBits = 23;  // 8 MiB — rents above this fail (maxPayload guards)
     private const int Classes = MaxClassBits - MinClassBits + 1; // 17
-    private const int FreeStackCapacity = 8192;
+    private const int Stripes = 8; // per-class stripe count (DESIGN §5: split contended hot lines)
+    private const int FreeStackCapacity = 2048;
 
-    private readonly LockFreeStack<nuint>[] _free = new LockFreeStack<nuint>[Classes];
+    private readonly LockFreeStack<nuint>[] _free = new LockFreeStack<nuint>[Classes * Stripes];
+    [ThreadStatic] private static int t_stripe;
+    private static int _stripeSeq;
+
+    private static int Stripe()
+    {
+        if (t_stripe == 0)
+            t_stripe = (System.Threading.Interlocked.Increment(ref _stripeSeq) % (Stripes - 1)) + 1;
+        return t_stripe;
+    }
     private readonly List<NativeBlock> _chunks = [];
     private readonly object _chunkLock = new();
     private long _acquisitions;
@@ -42,7 +53,7 @@ public sealed unsafe class MsgBufPool : IDisposable
 
     public MsgBufPool()
     {
-        for (int i = 0; i < Classes; i++)
+        for (int i = 0; i < Classes * Stripes; i++)
             _free[i] = new LockFreeStack<nuint>(FreeStackCapacity);
     }
 
@@ -70,17 +81,50 @@ public sealed unsafe class MsgBufPool : IDisposable
         int classIdx = bits - MinClassBits;
         nuint size = (nuint)1 << bits;
 
-        if (!_free[classIdx].TryPop(out nuint block))
-            block = CarveChunk(classIdx, size);
+        int slot = classIdx * Stripes + Stripe();
+        if (!_free[slot].TryPop(out nuint block))
+        {
+            // steal from sibling stripes before mapping fresh memory (threads migrate roles;
+            // without stealing, hot classes grow chunks unboundedly while others idle free)
+            bool stolen = false;
+            for (int s2 = 1; s2 < Stripes && !stolen; s2++)
+            {
+                int victim = classIdx * Stripes + (t_stripe + s2) % Stripes;
+                stolen = _free[victim].TryPop(out block);
+                if (stolen) slot = victim;
+            }
+            if (!stolen)
+            {
+                for (int s2 = 0; s2 < Stripes; s2++)
+                {
+                    int victim = classIdx * Stripes + s2;
+                    stolen = _free[victim].TryPop(out block);
+                    if (stolen) { slot = victim; break; }
+                }
+            }
+            if (!stolen)
+                block = CarveChunk(classIdx * Stripes + Stripe(), classIdx, size);
+        }
 
         Interlocked.Increment(ref _acquisitions);
         Interlocked.Increment(ref _outstanding);
 
-        uint* hdr = (uint*)(block + HeaderBytes);
+        // header lives in the 16 bytes BEFORE the payload handle — every consumer (Release,
+        // GetLength, AddRef, Capacity) addresses it relative to the handle. Writing it at
+        // block+HeaderBytes put it inside the payload and made Release corrupt the PREVIOUS
+        // block's live header: one word, heap corruption, SIGSEGV in malloc (DESIGN §20).
+        uint* hdr = (uint*)block;
+#if BELL_POOLCHECK
+        if (hdr[0] != 0 && hdr[0] != Magic)
+            throw new InvalidOperationException($"pool: corrupt block hdr at {block:x} ([{hdr[0]:x} {hdr[1]:x} {hdr[2]:x} {hdr[3]:x}])");
+#endif
         hdr[0] = (uint)(size - HeaderBytes); // capacity
         hdr[1] = 0;                          // refs
         hdr[2] = 0;                          // len
         hdr[3] = (uint)classIdx;
+#if BELL_POOLCHECK
+        *(uint*)((nuint)block + size - 4) = Magic; // tail canary — payload end+... (capacity region last word is writable scratch)
+#endif
         return (long)(block + HeaderBytes);
     }
 
@@ -90,12 +134,17 @@ public sealed unsafe class MsgBufPool : IDisposable
         if (handle == 0)
             return false;
         uint* hdr = (uint*)((nuint)handle - HeaderBytes);
+#if BELL_POOLCHECK
+        if (hdr[1] == 0)
+            throw new InvalidOperationException($"pool: DOUBLE-RELEASE handle={handle:x} hdr=[{hdr[0]:x} {hdr[1]:x} {hdr[2]:x} {hdr[3]:x}]");
+#endif
         if (Interlocked.Decrement(ref hdr[1]) != 0)
             return false;
 
         int classIdx = (int)hdr[3];
         Interlocked.Decrement(ref _outstanding);
-        if (!_free[classIdx].TryPush((nuint)handle - HeaderBytes))
+        int slot = classIdx * Stripes + Stripe();
+        if (!_free[slot].TryPush((nuint)handle - HeaderBytes))
         {
             // free-stack overflow (8192/class vs ring capacities — effectively unreachable):
             // leak the block rather than free memory another thread may still observe. Fail-loud count.
@@ -127,7 +176,7 @@ public sealed unsafe class MsgBufPool : IDisposable
         return bits;
     }
 
-    private nuint CarveChunk(int classIdx, nuint blockSize)
+    private nuint CarveChunk(int slot, int classIdx, nuint blockSize)
     {
         // ~256 KiB per chunk (at least 1 block); chunks return to the OS only at pool dispose
         int blocks = (int)Math.Max(1, (256 * 1024) / (uint)blockSize);
@@ -143,7 +192,7 @@ public sealed unsafe class MsgBufPool : IDisposable
 
         nint basePtr = chunk.Pointer;
         for (int i = 1; i < blocks; i++)
-            _free[classIdx].TryPush((nuint)(basePtr + (nint)((ulong)i * (ulong)blockSize)));
+            _free[slot].TryPush((nuint)(basePtr + (nint)((ulong)i * (ulong)blockSize)));
         return (nuint)basePtr;
     }
 }

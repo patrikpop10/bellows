@@ -9,7 +9,7 @@ namespace Bellows.Routing;
 /// are interlocked because the delivery path mutates them from arbitrary publisher threads.</summary>
 internal sealed class Subscription
 {
-    public readonly Conn Target;
+    public readonly IDeliveryTarget Target;
     public readonly uint Sid;
     public readonly ulong SubjectId;
     public readonly long[]? Tokens;      // non-null only for wildcard subscriptions
@@ -19,7 +19,7 @@ internal sealed class Subscription
     public int Tail;                     // -1 = unbounded; else remaining deliveries
     public int Active = 1;
 
-    public Subscription(Conn target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
+    public Subscription(IDeliveryTarget target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
         ulong queueId, QueueGroup? group, uint maxMsgs)
     {
         Target = target;
@@ -119,7 +119,7 @@ internal sealed class Router
     private readonly Lock _write = new();
     private readonly List<Subscription> _subs = [];
     private readonly Dictionary<(string, ulong), QueueGroup> _groups = [];
-    private readonly List<(Conn Conn, DateTime RetiredUtc)> _retiring = [];
+    private readonly List<(IDeliveryTarget Conn, DateTime RetiredUtc)> _retiring = [];
     private RoutingSnapshot _snap = RoutingSnapshot.Empty;
 
     public Router(Server server)
@@ -138,7 +138,7 @@ internal sealed class Router
 
     // ---- writer side -----------------------------------------------------------------------------
 
-    public bool Subscribe(Conn target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
+    public bool Subscribe(IDeliveryTarget target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
         ulong queueId, byte[]? queueBytes, uint maxMsgs)
     {
         lock (_write)
@@ -163,7 +163,7 @@ internal sealed class Router
 
     /// <summary>UNSUB: maxMsgs == 0 removes now; &gt; 0 arms a delivery tail (§6) that the delivery
     /// path counts down and then removes itself.</summary>
-    public void Unsubscribe(Conn target, uint sid, uint maxMsgs)
+    public void Unsubscribe(IDeliveryTarget target, uint sid, uint maxMsgs)
     {
         lock (_write)
         {
@@ -183,7 +183,7 @@ internal sealed class Router
     }
 
     /// <summary>Conn teardown: drop all subs, retire the delivery ring for the sweeper.</summary>
-    public void RemoveConn(Conn conn)
+    public void RemoveConn(IDeliveryTarget conn)
     {
         lock (_write)
         {
@@ -209,7 +209,7 @@ internal sealed class Router
     /// enqueue can exist (Conn ring is dead-flagged through its own sequence gate).</summary>
     public void SweepRetired()
     {
-        Conn[] due;
+        IDeliveryTarget[] due;
         lock (_write)
         {
             DateTime cutoff = DateTime.UtcNow - TimeSpan.FromSeconds(2); // settle window ≫ publish work
@@ -218,10 +218,10 @@ internal sealed class Router
                 _retiring.RemoveAll(e => e.RetiredUtc < cutoff);
         }
         foreach (var conn in due)
-            conn.RetireDeliveryRing();
+            conn.RetireDelivery();
     }
 
-    private bool RemoveCoreLocked(Conn target, uint sid)
+    private bool RemoveCoreLocked(IDeliveryTarget target, uint sid)
     {
         for (int i = 0; i < _subs.Count; i++)
         {
@@ -241,14 +241,14 @@ internal sealed class Router
     /// are trivially complete).</summary>
     public void DisposeRetired()
     {
-        Conn[] all;
+        IDeliveryTarget[] all;
         lock (_write)
         {
             all = [.. _retiring.Select(e => e.Conn)];
             _retiring.Clear();
         }
         foreach (var conn in all)
-            conn.RetireDeliveryRing();
+            conn.RetireDelivery();
     }
 
     /// <summary>Ops/test probe: would a publish on this subject deliver right now? (exact
@@ -292,7 +292,7 @@ internal sealed class Router
     private void DisposeRetiredCoreLocked()
     {
         foreach (var (conn, _) in _retiring)
-            conn.RetireDeliveryRing();
+            conn.RetireDelivery();
         _retiring.Clear();
     }
 

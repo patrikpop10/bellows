@@ -10,6 +10,16 @@ using Bellows.Transport;
 
 namespace Bellows.Runtime;
 
+/// <summary>Anything the router can hand a ready DELIVER frame to (BCL conn or reactor conn).</summary>
+internal interface IDeliveryTarget
+{
+    bool IsClosed { get; }
+    /// <summary>Take ownership of one refs=1 MsgBuf; false = not enqueued (caller releases).</summary>
+    bool EnqueueRemote(long buf);
+    /// <summary>Post-RemoveConn retire (mini-epoch gate drain + ring dispose).</summary>
+    void RetireDelivery();
+}
+
 /// <summary>
 /// One BWP connection (DESIGN.md §3/§5): reader task parses frames off a native
 /// <see cref="ByteRing"/> and routes through the shared <see cref="Router"/> (M3); deliveries —
@@ -19,7 +29,7 @@ namespace Bellows.Runtime;
 /// Stable-C# discipline (DESIGN §18): native handles cross threads only as <c>long</c>; pointer
 /// math lives in SYNC helpers; ref-struct views never cross an await.
 /// </summary>
-internal sealed class Conn
+internal sealed class Conn : IDeliveryTarget
 {
     /// <summary>Cached per-alias subject facts: bytes + interned id + token plan (B8: the wire
     /// pays interning once per (connection, subject); publishes are pure integer work).</summary>
@@ -42,7 +52,7 @@ internal sealed class Conn
     private readonly byte[] _readBuf = new byte[64 * 1024];
     private byte[] _ctrlBuf = new byte[1024];
     private byte[] _partial = new byte[8192];                         // defrag scratch (partial frames only)
-    private byte[] _wbuf = new byte[64 * 1024];                       // coalescing send staging
+    private byte[] _wbuf = new byte[256 * 1024];                       // coalescing send staging
     private TaskCompletionSource? _wake;                              // writer park slot (B11)
     private int _closed;                                              // 0 live, 1 closing
     private int _ringDead;
@@ -402,7 +412,7 @@ internal sealed class Conn
     /// <summary>Thread-safe delivery enqueue with a mini-epoch gate: publishers increment
     /// <c>_enqueueGate</c>, recheck <c>_ringDead</c>, then publish to the ring; the sweeper flips
     /// dead and waits for the gate to drain before disposal (DESIGN §18 reclamation note).</summary>
-    internal bool EnqueueRemote(long buf)
+    public bool EnqueueRemote(long buf)
     {
         if (Volatile.Read(ref _ringDead) != 0 || IsClosed)
             return false;
@@ -437,7 +447,7 @@ internal sealed class Conn
 
     /// <summary>Router/sweeper teardown: dead-flag, drain stragglers, dispose the delivery ring.
     /// Only called after <see cref="Router.RemoveConn"/> + settle (gate drain makes it exact).</summary>
-    internal void RetireDeliveryRing()
+    public void RetireDelivery()
     {
         Volatile.Write(ref _ringDead, 1);
         var spin = default(SpinWait);
@@ -457,7 +467,7 @@ internal sealed class Conn
             while (true)
             {
                 int used = 0, taken = 0;
-                while (taken < 256 && DequeueDelivery(out long ptr))
+                while (taken < 512 && DequeueDelivery(out long ptr))
                 {
                     int len = MsgBuf.GetLength(ptr);
                     if (used + len > _wbuf.Length)
