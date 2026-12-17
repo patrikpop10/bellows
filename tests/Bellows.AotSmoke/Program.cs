@@ -99,6 +99,31 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
     }
 }
 
+// 8. M3 router: cross-connection fan-out + wildcard trie under NativeAOT
+{
+    var server = new Bellows.Runtime.Server();
+    await server.StartAsync(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+    await using (server)
+    {
+        var ep = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, server.Port);
+        await using var pub = await Bellows.Client.BellowsClient.ConnectAsync(ep, new Bellows.Client.ClientOptions());
+        await using var s1 = await Bellows.Client.BellowsClient.ConnectAsync(ep, new Bellows.Client.ClientOptions());
+        await using var s2 = await Bellows.Client.BellowsClient.ConnectAsync(ep, new Bellows.Client.ClientOptions());
+        int hits = 0;
+        var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        s1.Subscribe("aot.metrics.*", _ => { if (Interlocked.Increment(ref hits) == 3) both.TrySetResult(); });
+        s2.Subscribe("aot.metrics.cpu", _ => { if (Interlocked.Increment(ref hits) == 3) both.TrySetResult(); });
+        var ready = Environment.TickCount64 + 5000;
+        while (!server.HasMatchingSubscriptions("aot.metrics.cpu") && Environment.TickCount64 < ready)
+            await Task.Delay(5);
+        pub.Publish("aot.metrics.cpu", "c"u8);
+        pub.Publish("aot.metrics.mem", "m"u8);
+        await both.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(Volatile.Read(ref hits) == 3, "AOT cross-conn + trie fan-out");
+        Check(server.Pool.Outstanding == 0, "AOT router pool drained");
+    }
+}
+
 Console.WriteLine($"AotSmoke: {checks - failures}/{checks} checks passed");
 return failures == 0 ? 0 : 1;
 

@@ -155,6 +155,38 @@ public class ServerTests
     }
 
     [Fact]
+    public async Task RingSaturation_ClosesSlowConsumer_NeverSilentDrop()
+    {
+        // B10/§8 policy gate: an over-budget consumer gets CLOSE(SLOW_CONSUMER) with the
+        // counter incremented — the delivery is counted, not silently swallowed.
+        var server = await StartServerAsync(new ServerConfig
+        {
+            MaxPendingMsgs = 32,
+            MaxPendingBytes = 8 * 1024,
+        });
+        await using (server)
+        {
+            await using var pub = await ConnectAsync(server);
+            await using var sub = await ConnectAsync(server);
+            int got = 0;
+            sub.Subscribe("slow.test", _ => Interlocked.Increment(ref got));
+            await WaitUntil(() => server.HasMatchingSubscriptions("slow.test"), 2000);
+
+            var payload = new byte[1024];
+            for (int i = 0; i < 400; i++) // ≫ 32-frame ring: saturation guaranteed
+                pub.Publish("slow.test", payload);
+
+            await WaitUntil(() => Volatile.Read(ref server.Stats.SlowConsumerCloses) >= 1, 3000);
+            // deliveries stop being accepted the moment the policy fires:
+            int settled = Volatile.Read(ref got);
+            await Task.Delay(200);
+            Assert.True(Volatile.Read(ref server.Stats.SlowConsumerCloses) >= 1);
+            Assert.True(settled < 400, "silent-drop regression: subscriber consumed the entire flood");
+            Assert.Equal(0L, server.Pool.Outstanding); // the dropped-overflow buffer + drain released everything
+        }
+    }
+
+    [Fact]
     public async Task LeakCanary_EverythingReturnsToZeroAfterTeardown()
     {
         long blocksBefore = NativeBlock.LiveBlocks;

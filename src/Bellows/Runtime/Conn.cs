@@ -5,40 +5,51 @@ using System.Text;
 using Anvil.Collections;
 using Anvil.IO;
 using Bellows.Protocol.Wire;
+using Bellows.Routing;
 using Bellows.Transport;
 
 namespace Bellows.Runtime;
 
 /// <summary>
 /// One BWP connection (DESIGN.md §3/§5): reader task parses frames off a native
-/// <see cref="ByteRing"/>, routes (M2: exact-match echo on this connection — M3 replaces the match
-/// step), encodes DELIVER frames into refcounted <see cref="MsgBuf"/> blocks, and hands them to
-/// the writer task through a bounded <see cref="MpMcRing{T}"/>.
+/// <see cref="ByteRing"/> and routes through the shared <see cref="Router"/> (M3); deliveries —
+/// including this connection's own — arrive as refcounted <see cref="MsgBuf"/> handles in the
+/// bounded <see cref="MpMcRing{T}"/>, and the writer task coalesces bursts into single sends.
 ///
-/// Stable-C# discipline (DESIGN §17): pointer/nuint work lives exclusively in SYNC unsafe helpers
-/// (<see cref="MsgBuf"/>, staging copies); async methods only move around <see cref="Memory{T}"/>
-/// over pooled arrays — C# 15 "updated memory safety rules" would be needed to keep native
-/// pointers live across awaits, and we stay on stable LangVersion. The M4 engine removes the
-/// staging copy by writing native buffers straight through writev.
+/// Stable-C# discipline (DESIGN §18): native handles cross threads only as <c>long</c>; pointer
+/// math lives in SYNC helpers; ref-struct views never cross an await.
 /// </summary>
 internal sealed class Conn
 {
+    /// <summary>Cached per-alias subject facts: bytes + interned id + token plan (B8: the wire
+    /// pays interning once per (connection, subject); publishes are pure integer work).</summary>
+    private sealed class AliasInfo
+    {
+        public byte[] Bytes = [];
+        public ulong Id;
+        public long[] Tokens = [];
+    }
+
     private readonly Server _server;
     private readonly IConnTransport _io;
     private readonly MsgBufPool _pool;
     private readonly ByteRing _rx;
     private readonly MpMcRing<nuint> _delivery;
-    private readonly Dictionary<uint, byte[]> _aliases = [];       // client REG space (reader-only)
-    private readonly List<(uint Sid, byte[] Subject, uint Tail)> _subs = [];
+    private readonly Dictionary<uint, AliasInfo> _aliases = [];       // client REG space (reader-only)
+    private readonly HashSet<uint> _sids = [];                        // active sids (reader-only)
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly byte[] _readBuf;
+    private readonly byte[] _readBuf = new byte[64 * 1024];
     private byte[] _ctrlBuf = new byte[1024];
-    private byte[] _partial = new byte[8192]; // defrag scratch (partial frames only)
-    private TaskCompletionSource? _wake;                           // writer park slot (B11)
-    private int _closed;                                           // 0 live, 1 closing
+    private byte[] _partial = new byte[8192];                         // defrag scratch (partial frames only)
+    private byte[] _wbuf = new byte[64 * 1024];                       // coalescing send staging
+    private TaskCompletionSource? _wake;                              // writer park slot (B11)
+    private int _closed;                                              // 0 live, 1 closing
+    private int _ringDead;
+    private long _enqueueGate;                                        // mini-epoch: in-flight remote enqueues
     private long _pendingBytes;
     private volatile bool _welcomed;
+    private int _ctrlLen;
 
     public Conn(Server server, IConnTransport io, MsgBufPool pool)
     {
@@ -46,7 +57,7 @@ internal sealed class Conn
         _io = io;
         _pool = pool;
         var cfg = server.Config;
-        // ring sized so a frame can never outrun its buffer (defrag needs readable ≤ free): 2× max frame
+        // ring sized so a frame can never outrun its buffer: 2× max frame
         long minRing = 2L * (cfg.MaxPayload + Bwp.FrameOverhead + Bwp.FrameHeaderSize);
         int bits = 12;
         while ((1L << bits) < minRing && bits < 26) bits++;
@@ -54,7 +65,6 @@ internal sealed class Conn
         int ringCap = 16;
         while (ringCap < cfg.MaxPendingMsgs) ringCap <<= 1;
         _delivery = new MpMcRing<nuint>((nuint)ringCap);
-        _readBuf = new byte[64 * 1024];
     }
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
@@ -70,7 +80,6 @@ internal sealed class Conn
         CloseReason closeType = CloseReason.ProtocolViolation;
         try
         {
-            // HELLO is the first thing out (PROTOCOL.md §4)
             BuildHello(cfg);
             await SendBytesAsync(_ctrlBuf, 0, _ctrlLen);
 
@@ -83,7 +92,7 @@ internal sealed class Conn
                 int want = ContiguousFreeBytes();
                 if (want == 0)
                 {
-                    closeReason = "stalled read ring"; // unreadable backlog: nothing short of closing helps
+                    closeReason = "stalled read ring";
                     break;
                 }
                 if (want > _readBuf.Length)
@@ -147,8 +156,6 @@ internal sealed class Conn
 
     private enum ParseStep { Parsed, NeedBytes, Failed }
 
-    /// <summary>One parse step off the ring; frame dispatch runs synchronously (views are ref
-    /// structs — they never cross an await). Consume/commit discipline lives here.</summary>
     private ParseStep ParseOne(ref CloseReason closeType, ref string closeReason)
     {
         _rx.AsSpans(out ReadOnlySpan<byte> a, out ReadOnlySpan<byte> b);
@@ -158,7 +165,11 @@ internal sealed class Conn
         {
             case FrameOutcome.Ok:
                 _rx.CommitRead((nuint)consumed);
-                return HandleFrame(f) ? ParseStep.Parsed : MarkClose(ref closeType, ref closeReason, CloseReason.ProtocolViolation, "closing");
+                if (HandleFrame(f))
+                    return ParseStep.Parsed;
+                closeType = CloseReason.ProtocolViolation;
+                closeReason = "closing";
+                return ParseStep.Failed;
             case FrameOutcome.Skipped:
                 _rx.CommitRead((nuint)consumed);
                 return ParseStep.Parsed;
@@ -172,13 +183,6 @@ internal sealed class Conn
                     return ParseStep.Parsed; // retry with a contiguous window
                 return ParseStep.NeedBytes;
         }
-
-        static ParseStep MarkClose(ref CloseReason t, ref string r, CloseReason cr, string msg)
-        {
-            t = cr;
-            r = msg;
-            return ParseStep.Failed;
-        }
     }
 
     private void StageIntoRing(byte[] src, int count)
@@ -190,18 +194,17 @@ internal sealed class Conn
         _rx.CommitWrite((nuint)count);
     }
 
-    /// <summary>
-    /// Re-linearize a WRAPPED readable region. In-place moves are impossible without reordering
-    /// the stream ([a][b] → [b][a] silently corrupts framing — caught by the 200 k bench at the
-    /// first ring wrap, DESIGN §18). Instead: snapshot readable into the partial scratch,
-    /// Clear() the ring (readable ≤ maxFrame ≪ capacity here), re-stage contiguously at offset 0.
-    /// Only invoked when a parse hit NeedMore across the wrap, so steady-state cost is zero.
-    /// </summary>
+    /// <summary>Read size MUST come from the contiguous window (ReserveContiguous clamps at the
+    /// buffer end — DESIGN §18).</summary>
+    private int ContiguousFreeBytes() => (int)_rx.ReserveContiguous(_rx.Free).Length;
+
+    /// <summary>Re-linearize a wrapped readable region via scratch snapshot + Clear()
+    /// (in-place moves reorder the stream — DESIGN §18; readable here ≤ one partial frame).</summary>
     private bool DefragRing()
     {
         _rx.AsSpans(out ReadOnlySpan<byte> a, out ReadOnlySpan<byte> b);
         if (a.IsEmpty || b.IsEmpty)
-            return false; // already contiguous
+            return false;
         int count = a.Length + b.Length;
         if (_partial.Length < count)
             Array.Resize(ref _partial, Math.Max(count, 8 * 1024));
@@ -213,19 +216,6 @@ internal sealed class Conn
         _partial.AsSpan(0, count).CopyTo(window);
         _rx.CommitWrite((nuint)count);
         return true;
-    }
-
-    /// <summary>Read size MUST come from the contiguous window (ReserveContiguous clamps at the
-    /// buffer end) — sizing by total Free overruns StageIntoRing's CopyTo. (Caught by the 200 k
-    /// bench stall: an ArgumentException surfacing as one ProtocolErrorClose.)</summary>
-    private int ContiguousFreeBytes() => (int)_rx.ReserveContiguous(_rx.Free).Length;
-
-    private bool EnqueueDelivery(long handle) => _delivery.TryEnqueue((nuint)handle);
-    private bool DequeueDelivery(out long handle)
-    {
-        bool got = _delivery.TryDequeue(out nuint ptr);
-        handle = (long)ptr;
-        return got;
     }
 
     private static CloseReason MapFrameError(FrameError ferr) => ferr switch
@@ -273,22 +263,47 @@ internal sealed class Conn
                         SendCloseSync(CloseReason.MaxAliases, "alias budget spent");
                         return false;
                     }
-                    _aliases[r.Alias] = r.Subject.ToArray();
+                    byte[] bytes = r.Subject.ToArray();
+                    _aliases[r.Alias] = new AliasInfo
+                    {
+                        Bytes = bytes,
+                        Id = _server.Router.InternSubject(bytes),
+                        Tokens = _server.Router.Tokenize(bytes),
+                    };
                     return true;
                 }
 
                 case FrameKind.Sub:
                 {
                     SubView sub = Frames.ReadSub(f.Body);
-                    if (_subs.Count >= cfg.MaxSubscriptions)
+                    if (_sids.Count >= cfg.MaxSubscriptions)
                     {
                         SendCloseSync(CloseReason.MaxSubscriptions, "subscription cap");
                         return false;
                     }
-                    byte[] subject = ResolveSubject(sub.SubjMode, sub.SubjAlias, sub.SubjInline);
-                    uint sid = sub.Sid; // hoist: ref-struct locals must not be captured in lambdas
-                    _subs.RemoveAll(e => e.Sid == sid);
-                    _subs.Add((sid, subject, 0));
+                    if (!_sids.Add(sub.Sid))
+                    {
+                        SendCloseSync(CloseReason.DuplicateSid, $"sid {sub.Sid} active");
+                        return false;
+                    }
+                    AliasInfo subject = Resolve(sub.SubjMode, sub.SubjAlias, sub.SubjInline, "SUB subject");
+                    if (HasInternalGt(subject.Tokens))
+                    {
+                        SendCloseSync(CloseReason.ProtocolViolation, "'>' must be the last token");
+                        return false;
+                    }
+                    ulong queueId = 0;
+                    byte[]? queueBytes = null;
+                    if (sub.QueueMode != RefMode.None)
+                    {
+                        AliasInfo queue = Resolve(sub.QueueMode, sub.QueueAlias, sub.QueueInline, "SUB queue");
+                        queueId = queue.Id;
+                        queueBytes = queue.Bytes;
+                    }
+                    // subject key + tokens: wildcards route through the trie, exact through the map
+                    long[]? tokens = InternTable.HasWildcard(subject.Tokens) ? subject.Tokens : null;
+                    string key = Encoding.UTF8.GetString(subject.Bytes);
+                    _server.Router.Subscribe(this, sub.Sid, subject.Id, tokens, key, queueId, queueBytes, 0);
                     Interlocked.Add(ref _server.Stats.Subscriptions, 1);
                     return true;
                 }
@@ -296,12 +311,9 @@ internal sealed class Conn
                 case FrameKind.Unsub:
                 {
                     (uint sid, uint max) = Frames.ReadUnsub(f.Body);
+                    _server.Router.Unsubscribe(this, sid, max);
                     if (max == 0)
-                        _subs.RemoveAll(e => e.Sid == sid);
-                    else
-                        for (int i = 0; i < _subs.Count; i++)
-                            if (_subs[i].Sid == sid)
-                                _subs[i] = (_subs[i].Sid, _subs[i].Subject, max);
+                        _sids.Remove(sid); // tail-unsub keeps the sid until the flush completes
                     return true;
                 }
 
@@ -314,8 +326,16 @@ internal sealed class Conn
                         SendCloseSync(CloseReason.PayloadTooBig, "payload over negotiated max");
                         return false;
                     }
-                    if (!RouteEcho(pub))
-                        return false;
+                    AliasInfo subject = Resolve(pub.SubjMode, pub.SubjAlias, pub.SubjInline, "PUB subject");
+                    ReadOnlySpan<byte> replyBytes = pub.ReplyMode switch
+                    {
+                        RefMode.Alias => Resolve(pub.ReplyMode, pub.ReplyAlias, default, "PUB reply").Bytes,
+                        RefMode.Inline => pub.ReplyInline,
+                        _ => default,
+                    };
+                    // §5 echo rule, M3 form: refs travel inline to targets (server never borrows
+                    // the publisher's alias space on foreign connections)
+                    _server.Router.Publish(subject.Id, subject.Tokens, subject.Bytes, replyBytes, pub.Payload);
                     return true;
                 }
 
@@ -328,7 +348,7 @@ internal sealed class Conn
                 }
 
                 case FrameKind.Pong:
-                    return true; // server-side heartbeat bookkeeping lands with M5
+                    return true; // server-side heartbeat accounting lands with M5
 
                 case FrameKind.Close:
                     return false;
@@ -352,93 +372,80 @@ internal sealed class Conn
         }
     }
 
-    /// <summary>M2 echo routing: exact subject match on this connection. M3 replaces the match
-    /// step with the shared COW registry + cross-connection rings; the MsgBuf handoff below is
-    /// already the final M3 shape (B6 publish rule: refs before ring enqueue).</summary>
-    private bool RouteEcho(in PubView pub)
+    private static bool HasInternalGt(long[] tokens)
     {
-        var cfg = _server.Config;
-        byte[] subject = ResolveSubject(pub.SubjMode, pub.SubjAlias, pub.SubjInline);
-        for (int i = _subs.Count - 1; i >= 0; i--)
-        {
-            (uint sid, byte[] sub, uint tail) = _subs[i];
-            if (!subject.AsSpan().SequenceEqual(sub))
-                continue;
-
-            SubjectRef subjRef = pub.SubjMode == RefMode.Alias
-                ? SubjectRef.OfAlias(pub.SubjAlias)
-                : SubjectRef.OfInline(subject);
-            SubjectRef replyRef = pub.ReplyMode switch
-            {
-                RefMode.Alias => SubjectRef.OfAlias(pub.ReplyAlias),
-                RefMode.Inline => SubjectRef.OfInline(pub.ReplyInline),
-                _ => SubjectRef.None,
-            };
-
-            long buf;
-            int frameLen;
-            try
-            {
-                int frameSize = Bwp.FrameHeaderSize + DeliverFixed.WireSize
-                                + subjRef.ExtraSize + replyRef.ExtraSize + pub.Payload.Length;
-                buf = _pool.Acquire(frameSize);
-                EncodeDeliver(buf, frameSize, sid, subjRef, replyRef, pub.Payload);
-                frameLen = MsgBuf.GetLength(buf);
-            }
-            catch (Exception)
-            {
-                _server.CountSlowConsumer();
-                SendCloseSync(CloseReason.SlowConsumer, "buffer pool exhausted");
-                return false;
-            }
-
-            MsgBuf.AddRef(buf); // refs = 1 BEFORE ring handoff (B6)
-            if (!EnqueueDelivery(buf))
-            {
-                _pool.Release(buf);
-                _server.CountSlowConsumer();
-                SendCloseSync(CloseReason.SlowConsumer, "delivery buffer saturated");
-                return false;
-            }
-
-            long pending = Interlocked.Add(ref _pendingBytes, frameLen);
-            Interlocked.Add(ref _server.Stats.Delivered, 1);
-            Volatile.Read(ref _wake)?.TrySetResult(); // wake parked writer
-
-            if (pending > cfg.MaxPendingBytes)
-            {
-                _server.CountSlowConsumer();
-                SendCloseSync(CloseReason.SlowConsumer, "delivery bytes budget spent");
-                return false;
-            }
-
-            if (tail > 0)
-            {
-                if (--tail == 0)
-                    _subs.RemoveAt(i);
-                else
-                    _subs[i] = (sid, sub, tail);
-            }
-        }
-        return true;
+        for (int i = 0; i < tokens.Length - 1; i++)
+            if (tokens[i] == InternTable.TokenGt)
+                return true;
+        return false;
     }
 
-    // SYNC encode into the native block (pointer work stays out of async bodies)
-    private static void EncodeDeliver(long buf, int capacity, uint sid, SubjectRef subjRef,
-        SubjectRef replyRef, ReadOnlySpan<byte> payload)
-    {
-        var w = new BinWriter(MsgBuf.AsSpan(buf, capacity));
-        Frames.WriteDeliver(ref w, sid, subjRef, replyRef, payload);
-        MsgBuf.SetLength(buf, (int)w.Position);
-    }
-
-    private byte[] ResolveSubject(RefMode mode, uint alias, ReadOnlySpan<byte> inlineBytes)
+    private AliasInfo Resolve(RefMode mode, uint alias, ReadOnlySpan<byte> inlineBytes, string what)
     {
         if (mode == RefMode.Inline)
-            return inlineBytes.ToArray();
-        if (!_aliases.TryGetValue(alias, out byte[]? bound))
-            throw new WireException(CloseReason.BadAlias, $"alias {alias} not bound");
+        {
+            byte[] bytes = inlineBytes.ToArray();
+            return new AliasInfo
+            {
+                Bytes = bytes,
+                Id = _server.Router.InternSubject(bytes),
+                Tokens = _server.Router.Tokenize(bytes),
+            };
+        }
+        if (!_aliases.TryGetValue(alias, out AliasInfo? bound))
+            throw new WireException(CloseReason.BadAlias, $"{what}: alias {alias} not bound");
         return bound;
+    }
+
+    // ---- cross-thread delivery handoff (M3 router entry) -----------------------------------------
+
+    /// <summary>Thread-safe delivery enqueue with a mini-epoch gate: publishers increment
+    /// <c>_enqueueGate</c>, recheck <c>_ringDead</c>, then publish to the ring; the sweeper flips
+    /// dead and waits for the gate to drain before disposal (DESIGN §18 reclamation note).</summary>
+    internal bool EnqueueRemote(long buf)
+    {
+        if (Volatile.Read(ref _ringDead) != 0 || IsClosed)
+            return false;
+        Interlocked.Increment(ref _enqueueGate);
+        try
+        {
+            if (Volatile.Read(ref _ringDead) != 0 || IsClosed)
+                return false;
+            if (!_delivery.TryEnqueue((nuint)buf))
+            {
+                // §8/B10: a full ring is a slow-consumer CLOSE, not a silent drop
+                _server.CountSlowConsumer();
+                SendCloseAsync(CloseReason.SlowConsumer, "delivery buffer saturated");
+                return false;
+            }
+
+            int len = MsgBuf.GetLength(buf);
+            long pending = Interlocked.Add(ref _pendingBytes, len);
+            Volatile.Read(ref _wake)?.TrySetResult();
+            if (pending > _server.Config.MaxPendingBytes)
+            {
+                _server.CountSlowConsumer();
+                SendCloseAsync(CloseReason.SlowConsumer, "delivery bytes budget spent"); // remote thread: async close
+            }
+            return true;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _enqueueGate);
+        }
+    }
+
+    /// <summary>Router/sweeper teardown: dead-flag, drain stragglers, dispose the delivery ring.
+    /// Only called after <see cref="Router.RemoveConn"/> + settle (gate drain makes it exact).</summary>
+    internal void RetireDeliveryRing()
+    {
+        Volatile.Write(ref _ringDead, 1);
+        var spin = default(SpinWait);
+        while (Volatile.Read(ref _enqueueGate) != 0)
+            spin.SpinOnce();
+        while (_delivery.TryDequeue(out nuint leftover))
+            _pool.Release((long)leftover);
+        _delivery.Dispose();
     }
 
     // ---- writer ---------------------------------------------------------------------------------
@@ -449,14 +456,33 @@ internal sealed class Conn
         {
             while (true)
             {
-                int drained = 0;
-                while (drained < 256 && DequeueDelivery(out long ptr))
+                int used = 0, taken = 0;
+                while (taken < 256 && DequeueDelivery(out long ptr))
                 {
-                    await DrainOneAsync(ptr);
-                    drained++;
+                    int len = MsgBuf.GetLength(ptr);
+                    if (used + len > _wbuf.Length)
+                    {
+                        if (taken > 0)
+                        {
+                            await SendBatchAsync(used);
+                            used = 0;
+                            taken = 0;
+                        }
+                        if (len > _wbuf.Length)
+                            Array.Resize(ref _wbuf, len); // single oversized frame: grow, never drop
+                    }
+                    MsgBuf.AsWrittenSpan(ptr).CopyTo(_wbuf.AsSpan(used)); // copied → safe to release
+                    used += len;
+                    taken++;
+                    _pool.Release(ptr);
+                    Interlocked.Add(ref _pendingBytes, -len);
+                    Interlocked.Add(ref _server.Stats.BytesOut, len);
                 }
-                if (drained > 0)
+                if (used > 0)
+                {
+                    await SendBatchAsync(used); // coalesced burst
                     continue;
+                }
 
                 // park protocol (B11, Dekker): publish intent THEN recheck — producers enqueue
                 // first and only then read _wake, so a wakeup can never be lost.
@@ -465,7 +491,7 @@ internal sealed class Conn
                 if (DequeueDelivery(out long recheck))
                 {
                     Volatile.Write(ref _wake, null);
-                    await DrainOneAsync(recheck);
+                    await SendSingleAsync(recheck);
                     continue;
                 }
                 if (IsClosed)
@@ -482,23 +508,36 @@ internal sealed class Conn
         }
         catch (Exception)
         {
-            // writer faults: finally-style cleanup below releases everything still queued
+            // writer faults: cleanup below releases everything still queued
         }
 
         while (DequeueDelivery(out long leftover))
             _pool.Release(leftover);
     }
 
-    private async Task DrainOneAsync(long ptr)
+    private async Task SendBatchAsync(int used)
     {
-        // M2 staging copy (stable LangVersion discipline); the M4 native-gather engine removes it.
+        await _sendLock.WaitAsync();
+        try
+        {
+            await _io.SendAsync(_wbuf.AsMemory(0, used));
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    private async Task SendSingleAsync(long ptr)
+    {
         byte[] copy = MsgBuf.ToPooledArray(ptr);
+        int len = MsgBuf.GetLength(ptr);
         try
         {
             await _sendLock.WaitAsync();
             try
             {
-                await _io.SendAsync(copy.AsMemory(0, MsgBuf.GetLength(ptr)));
+                await _io.SendAsync(copy.AsMemory(0, len));
             }
             finally
             {
@@ -507,17 +546,21 @@ internal sealed class Conn
         }
         finally
         {
-            int sentLen = MsgBuf.GetLength(ptr);
             ArrayPool<byte>.Shared.Return(copy);
             _pool.Release(ptr);
-            Interlocked.Add(ref _pendingBytes, -sentLen);
-            Interlocked.Add(ref _server.Stats.BytesOut, sentLen);
+            Interlocked.Add(ref _pendingBytes, -len);
+            Interlocked.Add(ref _server.Stats.BytesOut, len);
         }
     }
 
-    // ---- control sends & lifecycle ----------------------------------------------------------------
+    private bool DequeueDelivery(out long handle)
+    {
+        bool got = _delivery.TryDequeue(out nuint ptr);
+        handle = (long)ptr;
+        return got;
+    }
 
-    private int _ctrlLen;
+    // ---- control sends & lifecycle ----------------------------------------------------------------
 
     private void BuildHello(ServerConfig c)
     {
@@ -544,18 +587,10 @@ internal sealed class Conn
         _ctrlLen = (int)w.Position;
     }
 
-    private void BuildClose(CloseReason reason, string message)
+    private async ValueTask SendCtrlAsync()
     {
-        byte[] msg = Encoding.UTF8.GetBytes(message);
-        int need = Bwp.FrameHeaderSize + CloseFixed.WireSize + 2 + msg.Length;
-        if (need > _ctrlBuf.Length)
-            Array.Resize(ref _ctrlBuf, need);
-        var w = new BinWriter(_ctrlBuf);
-        Frames.WriteClose(ref w, reason, msg);
-        _ctrlLen = (int)w.Position;
+        await SendBytesAsync(_ctrlBuf, 0, _ctrlLen);
     }
-
-    private async ValueTask SendCtrlAsync() => await SendBytesAsync(_ctrlBuf, 0, _ctrlLen);
 
     private async ValueTask SendBytesAsync(byte[] buf, int offset, int length)
     {
@@ -577,20 +612,39 @@ internal sealed class Conn
         }
     }
 
-    /// <summary>Terminal: flush CLOSE (bounded), then half-close. Order matters — shutting down
-    /// before the flush would eat the frame the peer is waiting for.</summary>
+    /// <summary>Terminal: flush CLOSE (bounded), then half-close.</summary>
     private void SendCloseSync(CloseReason reason, string message)
     {
-        BuildClose(reason, message);
+        byte[] frame = BuildCloseFrame(reason, message);
         try
         {
-            _io.SendAsync(_ctrlBuf.AsMemory(0, (int)_ctrlLen)).AsTask().Wait(TimeSpan.FromSeconds(2));
+            _io.SendAsync(frame).AsTask().Wait(TimeSpan.FromSeconds(2));
         }
         catch (Exception)
         {
-            // peer already gone — the frame was best-effort
         }
         RequestClose();
+    }
+
+    /// <summary>Remote-thread close (slow consumer): dedicated buffer, no shared scratch.</summary>
+    private void SendCloseAsync(CloseReason reason, string message)
+    {
+        byte[] frame = BuildCloseFrame(reason, message);
+        _ = Task.Run(async () =>
+        {
+            try { await SendBytesAsync(frame, 0, frame.Length); }
+            finally { RequestClose(); }
+        });
+    }
+
+    private byte[] BuildCloseFrame(CloseReason reason, string message)
+    {
+        byte[] msg = Encoding.UTF8.GetBytes(message);
+        int size = Bwp.FrameHeaderSize + CloseFixed.WireSize + 2 + msg.Length;
+        byte[] buf = new byte[size];
+        var w = new BinWriter(buf);
+        Frames.WriteClose(ref w, reason, msg);
+        return buf[..(int)w.Position];
     }
 
     public void RequestClose()
@@ -609,10 +663,11 @@ internal sealed class Conn
         _io.Abort();
     }
 
+    /// <summary>Post-join teardown. The delivery ring is NOT disposed here — the router's
+    /// retire/sweep protocol owns it (remote publishers may still hold the snapshot).</summary>
     internal void DisposeNative()
     {
         _rx.Dispose();
-        _delivery.Dispose();
         _sendLock.Dispose();
     }
 
@@ -620,7 +675,7 @@ internal sealed class Conn
     private static void DebugAssert(bool cond)
     {
         if (!cond)
-            throw new InvalidOperationException("Conn: encoded frame overran MsgBuf capacity");
+            throw new InvalidOperationException("Conn: defrag window mismatch");
     }
 
     private static bool ConstantTimeEquals(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)

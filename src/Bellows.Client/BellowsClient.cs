@@ -91,14 +91,17 @@ public sealed class BellowsClient : IAsyncDisposable
         }
     }
 
-    public void Unsubscribe(uint sid)
+    /// <summary>maxMsgs = 0 removes now; &gt; 0 keeps the sub alive for that many further
+    /// deliveries (§6 tail flush).</summary>
+    public void Unsubscribe(uint sid, uint maxMsgs = 0)
     {
         lock (_lock)
         {
-            _subs.Remove(sid);
+            if (maxMsgs == 0)
+                _subs.Remove(sid);
             byte[] buf = new byte[Bwp.FrameHeaderSize + UnsubFixed.WireSize];
             var w = new BinWriter(buf);
-            Frames.WriteUnsub(ref w, sid, 0);
+            Frames.WriteUnsub(ref w, sid, maxMsgs);
             SendLocked(buf, w.Position);
         }
     }

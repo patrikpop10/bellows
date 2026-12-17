@@ -218,7 +218,7 @@ addendum for the reactor lands before merge, toolkit-style.)
 | **M0 — Scaffold** ✅ | Standalone `bellows` repo (B1): `src/Bellows` classlib + Tests/AotSmoke/Bench projects, slnx, CI; a complete wire parser (NATS text) proving build/fuzz/AOT machinery end-to-end | ✅ 59 unit + 50 k-iter fuzz + executed AOT smoke; 0-alloc bench verified. Superseded protocol (§15): parser kept in-tree as reference + bridge seed |
 | **M1 — BWP spec + codec** ✅ | `docs/PROTOCOL.md` (normative v0 + frozen §12 vectors), G2 wire structs + frame codec both directions, handshake/ping/close, `Bellows.Client` core (connect/sub/pub/request over TCP), golden corpus + GenGoldens tool | ✅ 96 unit (29 wire + 8 live loopback); 100 k-iter fuzz caught a u32→int gate bypass (§17); AOT smoke: real handshake + echo + MsgBuf (50/50); codec 13 ns encode / 8 ns decode / 0 B |
 | **M2 — Loopback echo** ✅ | `IConnTransport`/`SocketTransport`, `Server` + `Conn` (ByteRing read side, MpMcRing delivery, refcounted native `MsgBuf` pool), full frame plumbing with negotiated limits, `bell serve/sub/pub/req/ping/bench` CLI | ✅ 96 unit incl. live loopback + auth paths; leak canary green (`LiveBlocks` diff + pool debt); `bell bench` round-trips — 190 k msg/s JIT / 333 k msg/s from the AOT binary itself (§18) |
-| **M3 — Router core** | InternTable/AliasTable, COW registry (exact + `*`/`>` trie), fan-out via DeliverRing + MsgBuf, UNSUB w/ counts, request/reply, queue groups (basic RR) | fanout ≥1 M msg/s 256 B loopback; conservation stress: N pubs = exactly N×matches receives, no dups; alias churn leak-free |
+| **M3 — Router core** ✅ | `InternTable` (arena + SwissTable, tokens pre-interned per alias), COW `RoutingSnapshot` (exact `FlatMap` + wildcard trie + stable queue-group objects), cross-conn `MsgBuf` fan-out via per-target rings, tail-unsub, DUPLICATE/MAX closes, `HasMatchingSubscriptions` probe, writer burst coalescing | ✅ **1.46 M deliveries/s** (256 B loopback, ×4 fan-out, 8 publishers, conservation exact, p50 2.2 ms); 117 unit incl. churn/trie/queue/slow-consumer-policy suites; AotSmoke 52/52 incl. live router (§19) |
 | **M4 — Backpressure + I/O decision** | slow-consumer policy (`CLOSE` on ring saturation, B10); B5(a)-vs-(b) bake-off incl. writev/affinity spike; limits/config polish | ADR recorded here with benchmark table; aggregate ≥5 M msg/s on the winning engine; `gnatsd` measured as external reference yardstick (same box) |
 | **M5 — Ops surface** | `/varz`+`/healthz` mini-HTTP; stats/histograms (B15); graceful drain (client-visible `CLOSE`, client auto re-subscribes on reconnect); systemd/operability notes | soak 12 h: RSS flat, zero LiveBlocks drift, p99 stable |
 | **M6 — Hardening & 1.0-rc** | fuzz soak (both codecs), 10 k-connection churn stress, weak-memory review of reactor/claim-bit protocol, bench report committed, README/USAGE for server+client+CLI | full CI matrix (ISA-masked codec paths included), AOT publish, hot path 0 B/msg, JIT↔AOT interop green |
@@ -466,3 +466,54 @@ Findings & deliberate deviations (the expensive ones, written down so they stay 
   superseded by this — buffers crossing the ring are complete wire frames.
 - Deviation: `bell bench` measures the same-connection echo (M2 routing scope). Cross-connection
   subjects get the router at M3; the CLI prints the distinction so nobody reads 190 k as final.
+
+---
+
+## 19. M3 outcome notes (router, cross-connection fan-out, queue groups, verified on this machine)
+
+Shipped: `Routing/InternTable` (B8: immortal `Arena` + `FlatMap<Utf8Key, ulong, Utf8Key>`, subject
+and token ids in one namespace, `*`/`>` as reserved sentinels); `Routing/Router` (B7: single-lock
+writer, immutable `RoutingSnapshot` = exact `FlatMap` + wildcard trie + stable `QueueGroup`
+objects, `Volatile` root swap; readers pay one map probe + a trie walk with zero locks); conn
+integration (per-alias cached `Id`/`Tokens` so publishes are pure integer work; UNSUB tail
+arithmetic on the shared `Subscription`; DUPLICATE_SID/MAX_* closes per spec §6/§8); writer burst
+coalescing (`_wbuf` multi-frame sends, fairness cap of 256 frames); `Server.HasMatchingSubscriptions`
+(ops/test probe — the wire deliberately has no SUB ack, same class of behavior as NATS); bench
+`--pub-conns/--sub-conns` fan-out mode. M2's same-connection `RouteEcho` is gone — every delivery
+now flows through the router (single-conn case included, which keeps one code path).
+
+Measured (i9-12900K, loopback, 256 B): **1,461,632 deliveries/s exact-conservation** (4 subscriber
+× 8 publisher conns, credit-paced, p50 2.2 ms / p99 11.2 ms). Single pub conn ≈ 95 k msg/s is
+client-side syscall-bound (one `Send` per publish), not router-bound — MPUB batching (post-1.0)
+and the M4 engine move that ceiling. AotSmoke 52/52 incl. a live cross-connection trie fan-out
+under NativeAOT.
+
+- **The 300 k gate run earned the headline finding:** it initially reported 248 lost deliveries
+  with `slow=0` — the M3 rewrite had turned ring-full into a SILENT DROP (the M2 `RouteEcho`
+  close-policy never migrated into `EnqueueRemote`). Restored §8 policy: a failed `TryEnqueue`
+  counts `SLOW_CONSUMER`, closes the connection, releases the one in-flight buffer; plus a
+  regression test (`RingSaturation_ClosesSlowConsumer_NeverSilentDrop`) and bench worker pacing
+  (the unpaced 8×publishers were themselves the stressor). Lesson banked: policy code must move
+  WITH the code path it guards, and the long soak is what finds these — the suite stayed green
+  through all of it until the big run.
+
+Findings & deviations:
+- **Three bugs, all caught by new gates, none by reading code:** (1) coalescing writer dropped a
+  dequeued frame that didn't fit the batch tail (frame lost + refcount debt — deterministic
+  2 000-message stall; fixed: flush-then-grow, never drop mid-dequeue); (2) `Delivered` counter
+  moved with the delivery path and silently went to zero in the old assertion; (3) test flakiness
+  from xunit class-parallelism sharing the **global** `NativeBlock.LiveBlocks` canary — integration
+  assembly now runs serial (`DisableTestParallelization`); determinism > saved seconds for a 3 s
+  suite.
+- **Reclamation without epochs (as designed):** retired delivery rings are sweeper-drained 2 s
+  after `RemoveConn`; `EnqueueRemote` runs under a two-step sequence gate (increment → recheck
+  dead → enqueue) so the sweeper's wait-for-gate-zero is a mini-epoch — bounded spin, no hazard
+  pointers. Old snapshot generations' native maps go to the GC/finalizer backstop (Router.Dispose
+  releases the live one explicitly). Honest note for M4: if snapshot churn ever shows up in profiles,
+  the fix is map pooling per shard, not real-time reclamation.
+- **Deviation from §3 diagram:** "writer encodes DELIVER" is dead — the reader/now-router encodes
+  complete frames; writers only send bytes. Kept as-is from §18 with one addition: encoding happens
+  on the *publisher's* conn thread, which is what makes cross-connection fan-out lock-free.
+- **`Subscribe` wire-race surfaced in tests, not prod logic:** multi-connection tests must wait on
+  `HasMatchingSubscriptions` before publishing (probe, don't count — `LiveSubscriptions >= n` was
+  satisfied by stale subs from the previous churn round).

@@ -156,13 +156,16 @@ async Task<int> PingAsync(Dictionary<string, string?> o)
     return ok ? 0 : 1;
 }
 
-/// <summary>Round-trip bench: publishes through the alias path, subscriber measures end-to-end
-/// latency (send timestamp embedded in payload). M2 echo semantics = pub + sub on the SAME
-/// connection (cross-connection fan-out arrives with the M3 router, then --split will work).</summary>
+/// <summary>Round-trip bench: alias-path publishes, subscriber conns measure end-to-end latency
+/// (send timestamp embedded in payload). --sub-conns N puts N subscriber connections on the
+/// subject (M3 cross-connection fan-out); N=1 runs same-connection echo. Conservation is asserted
+/// (every sub must receive every message exactly once).</summary>
 async Task<int> BenchAsync(Dictionary<string, string?> o)
 {
     int msgs = o.TryGetValue("msgs", out string? m) && m is not null ? int.Parse(m) : 100_000;
     int size = o.TryGetValue("size", out string? s) && s is not null ? int.Parse(s) : 128;
+    int subConns = o.TryGetValue("sub-conns", out string? sc) && sc is not null ? int.Parse(sc) : 1;
+    int pubConns = o.TryGetValue("pub-conns", out string? pc) && pc is not null ? int.Parse(pc) : 1;
     Server? embedded = null;
     IPEndPoint ep = Endpoint(o);
 
@@ -178,67 +181,141 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
     long[] sendTicks = new long[msgs];
     var latencies = new double[msgs];
     int received = 0;
+    int totalExpected = msgs * subConns;
     var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     int exit = 1;
 
+    // subscriber connections: N=1 shares the publisher conn (echo mode); N>1 uses dedicated conns
+    var subClients = new List<BellowsClient>(subConns);
     try
     {
-        await using var client = await BellowsClient.ConnectAsync(ep, new ClientOptions());
-        client.Subscribe(subject, msg =>
+        bool shared = subConns == 1;
+        await using var pub = await BellowsClient.ConnectAsync(ep, new ClientOptions());
         {
-            int idx = UnsafeReadIndex(msg.Payload);
-            if (idx >= 0 && idx < msgs)
+            if (shared)
+                subClients.Add(pub); // shared echo mode (dispose is idempotent)
+            else
             {
-                latencies[idx] = (Stopwatch.GetTimestamp() - sendTicks[idx]) * 1000.0 / Stopwatch.Frequency;
-                if (Interlocked.Increment(ref received) == msgs)
-                    all.TrySetResult();
-            }
-        });
-
-        byte[] payload = new byte[size];
-        var sw = Stopwatch.StartNew();
-        const int inflightWindow = 1024; // credit flow: pace the producer to the writer's drain rate
-        for (int i = 0; i < msgs; i++)
-        {
-            EncodeIndex(payload, i);
-            sendTicks[i] = Stopwatch.GetTimestamp();
-            client.Publish(subject, payload);
-            int spin = 0;
-            while (Volatile.Read(ref received) + inflightWindow <= i)
-            {
-                if (++spin == 20_000_000)
+                for (int c = 0; c < subConns; c++)
                 {
-                    Console.Error.WriteLine($"stalled at i={i} received={Volatile.Read(ref received)}");
-                    if (embedded is not null)
-                        Console.Error.WriteLine($"server: delivered={embedded.Stats.Delivered} active={embedded.Stats.ActiveConnections} slow={embedded.Stats.SlowConsumerCloses} perr={embedded.Stats.ProtocolErrorCloses} outstanding={embedded.Pool.Outstanding} bytesIn={embedded.Stats.BytesIn} bytesOut={embedded.Stats.BytesOut}");
-                    return 3;
+                    var sc2 = await BellowsClient.ConnectAsync(ep, new ClientOptions());
+                    subClients.Add(sc2);
                 }
-                Thread.SpinWait(64);
             }
+            foreach (var sc2 in subClients)
+            {
+                var local = sc2;
+                long[] localTicks = sendTicks;
+                int cIdx = subClients.IndexOf(local);
+                local.Subscribe(subject, msg =>
+                {
+                    int idx = UnsafeReadIndex(msg.Payload);
+                    if (idx >= 0 && idx < msgs)
+                    {
+                        if (cIdx == 0)
+                            latencies[idx] = (Stopwatch.GetTimestamp() - localTicks[idx]) * 1000.0 / Stopwatch.Frequency;
+                        if (Interlocked.Increment(ref received) == totalExpected)
+                            all.TrySetResult();
+                    }
+                });
+            }
+
+            // §6: no SUB ack on the wire — wait until routing actually sees the subscriptions
+            if (embedded is not null)
+            {
+                var readyDeadline = Environment.TickCount64 + 10_000;
+                while (!embedded.HasMatchingSubscriptions(subject) && Environment.TickCount64 < readyDeadline)
+                    await Task.Delay(5);
+            }
+
+            byte[][] payloads = new byte[msgs][];
+            var sw = Stopwatch.StartNew();
+            const int inflightWindow = 1024; // credit flow: pace producers to the writer's drain rate
+            // parallel publishers round-robin the index space; each conn pipelining independently
+            var pubTasks = new List<Task>();
+            int nextIdx = 0;
+            var extraPubs = new List<BellowsClient>();
+            for (int px = 1; px < pubConns; px++)
+                extraPubs.Add(await BellowsClient.ConnectAsync(ep, new ClientOptions()));
+            void PaceOrFail(int i)
+            {
+                var spinDeadline = Environment.TickCount64 + 30_000;
+                while (Volatile.Read(ref received) + inflightWindow * subConns <= i * subConns)
+                {
+                    if (Environment.TickCount64 > spinDeadline)
+                    {
+                        Console.Error.WriteLine($"stalled at i={i} received={Volatile.Read(ref received)}/{totalExpected}");
+                        if (embedded is not null)
+                            Console.Error.WriteLine($"server: delivered={embedded.Stats.Delivered} active={embedded.Stats.ActiveConnections} slow={embedded.Stats.SlowConsumerCloses} perr={embedded.Stats.ProtocolErrorCloses} outstanding={embedded.Pool.Outstanding} subs={embedded.LiveSubscriptions}");
+                        Environment.Exit(3);
+                    }
+                    Thread.SpinWait(32);
+                }
+            }
+
+            void MainPublisherLoop()
+            {
+                while (true)
+                {
+                    int i = Interlocked.Increment(ref nextIdx) - 1;
+                    if (i >= msgs) return;
+                    var p = new byte[size];
+                    EncodeIndex(p, i);
+                    payloads[i] = p;
+                    sendTicks[i] = Stopwatch.GetTimestamp();
+                    pub.Publish(subject, p);
+                    PaceOrFail(i);
+                }
+            }
+            // fan publishers across connections (chunks of msgs/pubConns each)
+            int chunks = msgs / pubConns;
+            for (int w = 0; w < pubConns - 1; w++)
+            {
+                var worker = extraPubs[w];
+                pubTasks.Add(Task.Run(() =>
+                {
+                    for (int k = 0; k < chunks; k++)
+                    {
+                        int i = Interlocked.Increment(ref nextIdx) - 1;
+                        if (i >= msgs) break;
+                        var p = new byte[size];
+                        EncodeIndex(p, i);
+                        payloads[i] = p;
+                        sendTicks[i] = Stopwatch.GetTimestamp();
+                        worker.Publish(subject, p);
+                        PaceOrFail(i); // workers paced identically — no unpaced overflow storms
+                    }
+                }));
+            }
+            MainPublisherLoop(); // main thread takes the remainder (and pacing)
+            await Task.WhenAll(pubTasks);
+            long publishDoneMs = sw.ElapsedMilliseconds;
+
+            await all.Task.WaitAsync(TimeSpan.FromSeconds(60));
+            long totalMs = sw.ElapsedMilliseconds;
+
+            Array.Sort(latencies);
+            Console.WriteLine($"""
+                bench: {msgs} msgs x {size}B, fan-out x{subConns} ({(shared ? "same-conn echo" : "cross-connection router")})
+                  wall            : {totalMs} ms ({totalExpected / (double)Math.Max(1, totalMs) * 1000:N0} delivery/s)
+                  publish-side    : {publishDoneMs} ms ({msgs / (double)Math.Max(1, publishDoneMs) * 1000:N0} msg/s offered)
+                  latency p50     : {Percentile(latencies, 0.50):F3} ms
+                  latency p99     : {Percentile(latencies, 0.99):F3} ms
+                  latency max     : {latencies[^1]:F3} ms
+                  conservation    : {(received == totalExpected ? "exact" : $"{received}/{totalExpected} LOST")}
+                """);
+            exit = received == totalExpected ? 0 : 1;
         }
-        long publishDoneMs = sw.ElapsedMilliseconds;
-
-        await all.Task.WaitAsync(TimeSpan.FromSeconds(60));
-        long totalMs = sw.ElapsedMilliseconds;
-
-        Array.Sort(latencies);
-        Console.WriteLine($"""
-            bench: {msgs} msgs x {size}B, same-connection echo (BWP aliases active)
-              wall            : {totalMs} ms ({msgs / (double)Math.Max(1, totalMs) * 1000:N0} msg/s end-to-end)
-              publish-side    : {publishDoneMs} ms ({msgs / (double)Math.Max(1, publishDoneMs) * 1000:N0} msg/s offered)
-              latency p50     : {Percentile(latencies, 0.50):F3} ms
-              latency p99     : {Percentile(latencies, 0.99):F3} ms
-              latency max     : {latencies[^1]:F3} ms
-            """);
-        exit = received == msgs ? 0 : 1;
     }
     catch (TimeoutException)
     {
-        Console.Error.WriteLine($"bench TIMEOUT: got {received}/{msgs} messages");
+        Console.Error.WriteLine($"bench TIMEOUT: got {received}/{totalExpected} deliveries");
         exit = 1;
     }
     finally
     {
+        foreach (var sc2 in subClients)
+            await sc2.DisposeAsync();
         if (embedded is not null)
             await embedded.StopAsync();
     }

@@ -55,9 +55,17 @@ public sealed class Server : IAsyncDisposable
 
     public ServerConfig Config { get; }
     public ServerStats Stats { get; } = new();
+    public int LiveSubscriptions => Router?.ActiveSubscriptions ?? 0;
+
+    /// <summary>Ops/test probe: true when a publish on this subject would currently deliver.
+    /// Lets clients/tests confirm subscription registration without a wire-level SUB ack.</summary>
+    public bool HasMatchingSubscriptions(string subject) =>
+        Router is not null && Router.HasMatchingSubscriptions(System.Text.Encoding.UTF8.GetBytes(subject));
     /// <summary>Native message pool; exposed for leak-canary tests + ops stats (B15).</summary>
     public MsgBufPool Pool { get; }
     internal FrameLimits Limits { get; }
+    internal Routing.Router Router { get; private set; } = null!;
+    private Task? _sweeper;
 
     public int Port { get; private set; }
 
@@ -74,9 +82,20 @@ public sealed class Server : IAsyncDisposable
         _listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         _listener.Bind(bind ?? new IPEndPoint(IPAddress.Loopback, Config.Port));
         _listener.Listen(512);
+        Router = new Routing.Router(this);
         Port = ((IPEndPoint)_listener.LocalEndPoint!).Port;
         _acceptLoop = AcceptLoopAsync(_cts.Token);
+        _sweeper = SweepLoopAsync(_cts.Token);
         return Task.CompletedTask;
+    }
+
+    private async Task SweepLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { return; }
+            Router.SweepRetired();
+        }
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
@@ -107,6 +126,7 @@ public sealed class Server : IAsyncDisposable
         // join-before-dispose (memory-model §1): both tasks completed → native teardown is safe
         lock (_connsLock)
             _conns.Remove(conn);
+        Router.RemoveConn(conn); // retire + snapshot update before any native teardown
         conn.DisposeNative();
         Interlocked.Decrement(ref Stats.ActiveConnections);
     }
@@ -136,6 +156,17 @@ public sealed class Server : IAsyncDisposable
         while (Volatile.Read(ref Stats.ActiveConnections) > 0 && !deadline.IsCompleted)
             await Task.WhenAny(Task.Delay(25), deadline).ConfigureAwait(false);
 
+        // flush retired rings (both reader+writer joined, so gate drains are trivially complete)
+        Router.DisposeRetired();
+        try
+        {
+            if (_sweeper is not null)
+                await _sweeper;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        Router.Dispose();
         if (_ownsPool)
             Pool.Dispose();
     }
