@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Bellows.Client: managed AOT-friendly SDK over BWP (DESIGN.md B2 — the client is a
+       first-class deliverable now, not a test helper). Hot sends rent from ArrayPool;
+       handlers run on the pump thread — copy/queue inside the callback if you must hop. -->
+  <PropertyGroup>
+    <RootNamespace>Bellows.Client</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Bellows/Bellows.csproj" />
+  </ItemGroup>
+
+</Project>

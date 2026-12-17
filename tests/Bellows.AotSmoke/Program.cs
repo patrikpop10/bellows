@@ -45,6 +45,58 @@ ExpectNeedMore("PUB a 30\r\ntoo short");
 ExpectError("QUIT\r\n", ParseError.UnknownVerb);
 ExpectError("PUB a -1\r\n", ParseError.BadNumber);
 
+// 6. BWP golden corpus: encoder drift + decoder fidelity under NativeAOT
+foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
+{
+    Check(Bellows.Protocol.Wire.Goldens.Encode(name).AsSpan().SequenceEqual(bytes), $"BWP golden drift: {name}");
+    var outcome = Bellows.Protocol.Wire.FrameReader.TryParse(bytes,
+        Bellows.Protocol.Wire.FrameLimits.Default, out var f, out _, out _);
+    if (name == "optional_unknown")
+    {
+        Check(outcome == Bellows.Protocol.Wire.FrameOutcome.Skipped, "BWP optional skip under AOT");
+        continue;
+    }
+    Check(outcome == Bellows.Protocol.Wire.FrameOutcome.Ok, $"BWP frame decode: {name}");
+    switch (name)
+    {
+        case "hello": Check(Bellows.Protocol.Wire.Frames.ReadHello(f.Body).MaxPayload == 1_048_576, "hello fields"); break;
+        case "pub":
+        {
+            var pub = Bellows.Protocol.Wire.Frames.ReadPub(f.Body);
+            Check(pub.SubjAlias == 101 && pub.Payload.SequenceEqual("hello golden wire"u8), "pub hot path");
+            break;
+        }
+        case "deliver":
+        {
+            var del = Bellows.Protocol.Wire.Frames.ReadDeliver(f.Body);
+            Check(del.Sid == 1 && del.Payload.SequenceEqual("world"u8), "deliver hot path");
+            break;
+        }
+    }
+}
+
+// 7. live loopback handshake + alias pub/sub echo through real sockets, under NativeAOT
+{
+    var node = new Bellows.Runtime.EchoNode();
+    await node.StartAsync();
+    await using (node)
+    {
+        var tcs = new TaskCompletionSource<Bellows.Client.BellowsMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (var client = await Bellows.Client.BellowsClient.ConnectAsync(
+            new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, node.Port),
+            new Bellows.Client.ClientOptions { ConnectTimeout = TimeSpan.FromSeconds(5) }))
+        {
+            Check(client.Server?.ServerId == "bellows-echo-01", "AOT client handshook BWP");
+            client.Subscribe("aot.probe", m => tcs.TrySetResult(m));
+            client.Publish("aot.probe", "ping-aot"u8, replyTo: "_INBOX.aot");
+            var msg = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Check(msg.Payload.SequenceEqual("ping-aot"u8), "AOT echo payload");
+            Check(msg.ReplyTo == "_INBOX.aot", "AOT echo inline reply");
+            Check(await client.PingAsync(), "AOT ping/pong");
+        }
+    }
+}
+
 Console.WriteLine($"AotSmoke: {checks - failures}/{checks} checks passed");
 return failures == 0 ? 0 : 1;
 

@@ -1,0 +1,429 @@
+using System.Buffers;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Anvil.IO;
+using Bellows.Protocol.Wire;
+
+namespace Bellows.Client;
+
+/// <summary>
+/// BWP client: TCP connect → pump reads HELLO → replies START → resolves on WELCOME.
+/// All socket writes happen under one lock (frame ordering: REG before its PUB); reads and
+/// handler dispatch run on the single pump task. This is the M1 core — reconnect policy,
+/// async write queueing and cancellation plumbing land with M2 (DESIGN.md §7).
+/// </summary>
+public sealed class BellowsClient : IAsyncDisposable
+{
+    private readonly Socket _sock;
+    private readonly ClientOptions _opts;
+    private readonly object _lock = new();
+    private readonly WireBuffer _rx = new();
+    private readonly byte[] _readBuf = new byte[16 * 1024];
+    private readonly Dictionary<string, uint> _subjectAliases = [];          // client-side REG space
+    private readonly Dictionary<uint, string> _serverAliases = [];           // server-side REG space
+    private readonly Dictionary<uint, (Action<BellowsMessage> Handler, string Subject)> _subs = [];
+    private readonly Dictionary<ulong, TaskCompletionSource<bool>> _pongs = [];
+    private readonly TaskCompletionSource<ServerInfo> _welcomeTcs =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _lifetime = new();
+    private FrameLimits _limits = FrameLimits.Default;
+    private uint _nextSid = 1;
+    private uint _nextAlias = 1;
+    private uint _aliasMax = 1 << 20;
+    private uint _serverMaxPayload = Bwp.DefaultMaxPayload;
+    private uint _pingIntervalMs = 5_000;
+    private byte _pingMax = 3;
+    private ulong _pingCounter;
+    private int _state; // 0 open, 1 closing, 2 closed
+    private string? _closeDetail;
+    private Task? _pump;
+
+    public ServerInfo? Server { get; private set; }
+
+    private BellowsClient(Socket sock, ClientOptions opts)
+    {
+        _sock = sock;
+        _opts = opts;
+    }
+
+    public static async ValueTask<BellowsClient> ConnectAsync(IPEndPoint endpoint, ClientOptions? options = null)
+    {
+        options ??= new ClientOptions();
+        var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        var client = new BellowsClient(sock, options);
+        try
+        {
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(client._lifetime.Token);
+            connectCts.CancelAfter(options.ConnectTimeout);
+            await sock.ConnectAsync(endpoint, connectCts.Token).ConfigureAwait(false);
+            client._pump = Task.Run(client.PumpAsync);
+            await client._welcomeTcs.Task.WaitAsync(connectCts.Token).ConfigureAwait(false);
+            return client;
+        }
+        catch
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    // ---- public surface -------------------------------------------------------------------------
+
+    /// <summary>Register a subscription; handler runs on the pump thread — copy/queue inside if
+    /// you must hop. Returns the sid (unique per connection while active).</summary>
+    public uint Subscribe(string subject, Action<BellowsMessage> handler, string? queue = null)
+    {
+        ObjectDisposedException.ThrowIf(_state == 2, this);
+        lock (_lock)
+        {
+            uint sid = _nextSid++;
+            uint subjAlias = EnsureAliasLocked(subject);
+            uint queueAlias = queue is null ? 0 : EnsureAliasLocked(queue);
+            _subs[sid] = (handler, subject);
+            byte[] buf = new byte[Bwp.FrameHeaderSize + SubFixed.WireSize];
+            var w = new BinWriter(buf);
+            Frames.WriteSub(ref w, sid, SubjectRef.OfAlias(subjAlias),
+                queue is null ? SubjectRef.None : SubjectRef.OfAlias(queueAlias));
+            SendLocked(buf, w.Position);
+            return sid;
+        }
+    }
+
+    public void Unsubscribe(uint sid)
+    {
+        lock (_lock)
+        {
+            _subs.Remove(sid);
+            byte[] buf = new byte[Bwp.FrameHeaderSize + UnsubFixed.WireSize];
+            var w = new BinWriter(buf);
+            Frames.WriteUnsub(ref w, sid, 0);
+            SendLocked(buf, w.Position);
+        }
+    }
+
+    /// <summary>Alias hot path: subject goes through the per-connection REG table (cached —
+    /// repeated publishes cost zero string work beyond the dictionary hit). Reply inboxes are
+    /// sent inline (v0 rule: they are high-cardinality, aliasing them would burn the table).</summary>
+    public void Publish(string subject, ReadOnlySpan<byte> payload = default, string? replyTo = null)
+    {
+        ObjectDisposedException.ThrowIf(_state == 2, this);
+        byte[]? replyBytes = replyTo is null ? null : Encoding.UTF8.GetBytes(replyTo);
+        lock (_lock)
+        {
+            uint subjAlias = EnsureAliasLocked(subject);
+            int size = Bwp.FrameHeaderSize + PubFixed.WireSize
+                       + (replyBytes is null ? 0 : 2 + replyBytes.Length) + payload.Length;
+            byte[] buf = ArrayPool<byte>.Shared.Rent(size);
+            try
+            {
+                var w = new BinWriter(buf.AsSpan(0, size));
+                Frames.WritePub(ref w, SubjectRef.OfAlias(subjAlias),
+                    replyBytes is null ? SubjectRef.None : SubjectRef.OfInline(replyBytes), payload);
+                SendLocked(buf, w.Position);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf, clearArray: false);
+            }
+        }
+    }
+
+    /// <summary>Request/reply via an inbox subscription — the same DELIVER path, no wire extras (§6).
+    /// The span overload copies once; async signatures cannot carry ref structs.</summary>
+    public ValueTask<BellowsMessage> RequestAsync(string subject, ReadOnlySpan<byte> payload, CancellationToken ct = default)
+        => RequestAsyncCore(subject, payload.ToArray(), ct);
+
+    private async ValueTask<BellowsMessage> RequestAsyncCore(string subject, byte[] payload, CancellationToken ct)
+    {
+        string inbox = $"_INBOX.{Guid.NewGuid():N}";
+        var tcs = new TaskCompletionSource<BellowsMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        uint sid = Subscribe(inbox, m => tcs.TrySetResult(m));
+        byte[] copy = payload;
+        try
+        {
+            Publish(subject, copy);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(_opts.RequestTimeout);
+            return await tcs.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            Unsubscribe(sid);
+        }
+    }
+
+    public async ValueTask<bool> PingAsync(CancellationToken ct = default)
+    {
+        ulong opaque;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_lock)
+        {
+            opaque = ++_pingCounter;
+            _pongs[opaque] = tcs;
+            byte[] buf = new byte[Bwp.FrameHeaderSize + PingFixed.WireSize];
+            var w = new BinWriter(buf);
+            Frames.WritePingPong(ref w, FrameKind.Ping, opaque);
+            SendLocked(buf, w.Position);
+        }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(_opts.RequestTimeout);
+        try
+        {
+            return await tcs.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_lock) _pongs.Remove(opaque);
+            return false;
+        }
+    }
+
+    public void Close(string message = "")
+    {
+        lock (_lock)
+        {
+            if (_state != 0)
+                return;
+            _state = 1;
+            byte[] msg = Encoding.UTF8.GetBytes(message);
+            byte[] buf = new byte[Bwp.FrameHeaderSize + CloseFixed.WireSize + 2 + msg.Length];
+            var w = new BinWriter(buf);
+            Frames.WriteClose(ref w, CloseReason.Normal, msg);
+            SendLocked(buf, w.Position);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Close();
+        _lifetime.Cancel();
+        _sock.Dispose();
+        try
+        {
+            if (_pump is not null)
+                await _pump.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (SocketException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        _state = 2;
+        _lifetime.Dispose();
+    }
+
+    // ---- pump + dispatch -------------------------------------------------------------------------
+
+    private async Task PumpAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                int n = await _sock.ReceiveAsync(_readBuf, SocketFlags.None, _lifetime.Token).ConfigureAwait(false);
+                if (n == 0)
+                    break; // server closed
+
+                _readBuf.AsSpan(0, n).CopyTo(_rx.Writable(n));
+                _rx.CommitRead(n);
+
+                FrameOutcome outcome = FrameOutcome.NeedMore;
+                FrameError ferr = FrameError.None;
+                while (_rx.TryNextFrame(_limits, out RawFrame f, out outcome, out ferr))
+                    HandleFrame(f);
+                if (outcome == FrameOutcome.Error)
+                {
+                    Fault(new WireException(CloseReason.ProtocolViolation, $"framing error: {ferr}"));
+                    return;
+                }
+            }
+            Fault(new ConnectionClosedException(_closeDetail ?? "connection closed by peer"));
+        }
+        catch (OperationCanceledException)
+        {
+            Fault(new ConnectionClosedException("disposed"));
+        }
+        catch (SocketException se)
+        {
+            Fault(new ConnectionClosedException($"socket: {se.Message}"));
+        }
+        catch (WireException we)
+        {
+            Fault(we);
+        }
+    }
+
+    private void HandleFrame(RawFrame f)
+    {
+        switch (f.Kind)
+        {
+            case FrameKind.Hello:
+            {
+                HelloView h = Frames.ReadHello(f.Body);
+                _serverMaxPayload = h.MaxPayload;
+                _pingIntervalMs = h.PingIntervalMs;
+                _pingMax = h.PingMax;
+                _limits = FrameLimits.ForPayload((int)Math.Min(h.MaxPayload, Bwp.DefaultMaxPayload));
+                SendStart(h);
+                return;
+            }
+            case FrameKind.Welcome:
+            {
+                WelcomeView wv = Frames.ReadWelcome(f.Body);
+                _aliasMax = wv.AliasMax;
+                Server = new ServerInfo(Encoding.UTF8.GetString(wv.ServerId), _serverMaxPayload,
+                    _pingIntervalMs, _pingMax, wv.AliasMax);
+                _welcomeTcs.TrySetResult(Server);
+                return;
+            }
+            case FrameKind.Reg:
+            {
+                RegView r = Frames.ReadReg(f.Body);
+                lock (_lock)
+                    _serverAliases[r.Alias] = Encoding.UTF8.GetString(r.Subject);
+                return;
+            }
+            case FrameKind.Deliver:
+            {
+                DeliverView d = Frames.ReadDeliver(f.Body);
+                Action<BellowsMessage> handler;
+                string recSubject;
+                string? bound = null;
+                lock (_lock)
+                {
+                    if (!_subs.TryGetValue(d.Sid, out var rec))
+                        return; // §6: stale sid = silent drop
+                    (handler, recSubject) = rec;
+                    if (d.SubjMode != RefMode.Inline)
+                        _serverAliases.TryGetValue(d.SubjAlias, out bound);
+                }
+                // handler invoked OUTSIDE the lock — user callbacks may re-enter client APIs
+                string subject = d.SubjMode switch
+                {
+                    RefMode.Inline => Encoding.UTF8.GetString(d.SubjInline),
+                    _ => bound ?? recSubject, // same-connection echo of our own alias space (§5)
+                };
+                string? replyTo = d.ReplyMode == RefMode.Inline && !d.ReplyInline.IsEmpty
+                    ? Encoding.UTF8.GetString(d.ReplyInline)
+                    : null;
+                var msg = new BellowsMessage
+                {
+                    Sid = d.Sid,
+                    Subject = subject,
+                    ReplyTo = replyTo,
+                    Payload = d.Payload.ToArray(), // one copy at the client boundary (wire view dies with the buffer)
+                };
+                try
+                {
+                    handler(msg);
+                }
+                catch
+                {
+                    // user handlers must never take down the pump (M2 counts these)
+                }
+                return;
+            }
+            case FrameKind.Ping:
+            {
+                ulong op = Frames.ReadPing(f.Body);
+                lock (_lock)
+                {
+                    byte[] buf = new byte[Bwp.FrameHeaderSize + PingFixed.WireSize];
+                    var w = new BinWriter(buf);
+                    Frames.WritePingPong(ref w, FrameKind.Pong, op);
+                    SendLocked(buf, w.Position);
+                }
+                return;
+            }
+            case FrameKind.Pong:
+            {
+                ulong op = Frames.ReadPing(f.Body);
+                TaskCompletionSource<bool>? tcs;
+                lock (_lock)
+                {
+                    _pongs.TryGetValue(op, out tcs);
+                    _pongs.Remove(op);
+                }
+                tcs?.TrySetResult(true);
+                return;
+            }
+            case FrameKind.Close:
+            {
+                CloseView c = Frames.ReadClose(f.Body);
+                _closeDetail = $"server CLOSE({c.Reason}): {Encoding.UTF8.GetString(c.Message)}";
+                return; // EOF follows
+            }
+            default:
+                return; // non-OPTIONAL unknown kinds are rejected by FrameReader upstream
+        }
+    }
+
+    private void SendStart(HelloView h)
+    {
+        _ = h; // START's own version/caps come from options; HELLO fields already applied
+        byte[] clientId = Encoding.UTF8.GetBytes(_opts.ClientId);
+        byte[] token = Encoding.UTF8.GetBytes(_opts.Token ?? "");
+        byte[] user = Encoding.UTF8.GetBytes(_opts.User ?? "");
+        byte[] pass = Encoding.UTF8.GetBytes(_opts.Password ?? "");
+        int size = Bwp.FrameHeaderSize + StartFixed.WireSize + 8
+                   + clientId.Length + token.Length + user.Length + pass.Length;
+        byte[] buf = new byte[size];
+        var w = new BinWriter(buf);
+        Frames.WriteStart(ref w, Caps.None, clientId, token, user, pass);
+        lock (_lock)
+            SendLocked(buf, w.Position);
+    }
+
+    /// <summary>Bind-or-reuse a client alias; REG is written inside the caller's lock so it can
+    /// never reorder behind its first PUB/SUB (ordering rule §5). Caller holds <c>_lock</c>.</summary>
+    private uint EnsureAliasLocked(string subject)
+    {
+        if (_subjectAliases.TryGetValue(subject, out uint existing))
+            return existing;
+        if (_nextAlias > _aliasMax)
+            throw new WireException(CloseReason.MaxAliases, "alias budget exhausted");
+        uint alias = _nextAlias++;
+        byte[] bytes = Encoding.UTF8.GetBytes(subject);
+        int size = Bwp.FrameHeaderSize + RegFixed.WireSize + 2 + bytes.Length;
+        byte[] buf = new byte[size];
+        var w = new BinWriter(buf);
+        Frames.WriteReg(ref w, alias, bytes);
+        SendLocked(buf, w.Position);
+        _subjectAliases[subject] = alias;
+        return alias;
+    }
+
+    private void SendLocked(byte[] frame, nuint written)
+    {
+        if (_state != 0)
+            return;
+        try
+        {
+            _sock.Send(frame.AsSpan(0, (int)written), SocketFlags.None);
+        }
+        catch (SocketException)
+        {
+            _state = 1; // pump surfaces the close
+        }
+    }
+
+    private void Fault(Exception e)
+    {
+        _welcomeTcs.TrySetException(e);
+        TaskCompletionSource<bool>[] pending;
+        lock (_lock)
+        {
+            pending = [.. _pongs.Values];
+            _pongs.Clear();
+        }
+        foreach (var tcs in pending)
+            tcs.TrySetException(e);
+    }
+}
+
+public sealed class ConnectionClosedException(string message) : InvalidOperationException(message);
