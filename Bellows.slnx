@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Bellows/Bellows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Bellows.Tests/Bellows.Tests.csproj" />
+    <Project Path="tests/Bellows.AotSmoke/Bellows.AotSmoke.csproj" />
+  </Folder>
+  <Folder Name="/bench/">
+    <Project Path="bench/Bellows.Bench/Bellows.Bench.csproj" />
+  </Folder>
+</Solution>

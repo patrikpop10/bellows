@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - run: dotnet build Bellows.slnx -c Release
+      - run: dotnet test tests/Bellows.Tests -c Release --no-build
+
+  # M0 gate: the parser path must publish AND RUN under Native AOT (mirrors Anvil's AotSmoke).
+  aot-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Install clang (NativeAOT toolchain)
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - run: dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64
+      - run: ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke

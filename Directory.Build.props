@@ -1,0 +1,24 @@
+<Project>
+  <!--
+    Shared build settings for every Bellows project — same discipline as the Anvil toolkit
+    (docs/DESIGN.md B10): net11.0, unsafe allowed, AOT/trim analyzers as errors, no reflection
+    marshalling. Bellows is an application repo; it consumes Anvil via NuGet (Directory.Packages.props).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- .NET 11 SDK emits [assembly: DisableRuntimeMarshalling] from this property. -->
+    <DisableRuntimeMarshalling>true</DisableRuntimeMarshalling>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <!-- AOT/trim discipline: analyzer warnings are errors in Release (DESIGN.md B10). -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <TreatWarningsAsErrors Condition="'$(Configuration)' == 'Release'">true</TreatWarningsAsErrors>
+    <VersionPrefix>0.1.0</VersionPrefix>
+  </PropertyGroup>
+</Project>

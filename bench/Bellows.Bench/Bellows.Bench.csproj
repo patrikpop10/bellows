@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- BenchmarkDotNet host. The runner needs the JIT (IsAotCompatible=false below); the AOT
+       tier is produced via `dotnet publish -p:PublishAot=true` and driven with BDN's generated
+       contracts, same split as Anvil's bench project. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>false</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bellows/Bellows.csproj" />
+  </ItemGroup>
+
+</Project>

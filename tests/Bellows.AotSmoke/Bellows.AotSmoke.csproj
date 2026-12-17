@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- NativeAOT smoke: publishes with PublishAot and EXECUTES representative parser paths
+       (mirrors Anvil.AotSmoke). Proves trim/AOT cleanliness of the hot path, not just the build. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <PublishAot>true</PublishAot>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <IlcArg Include="--instruction-set" />
+    <IlcArg Include="x86-64-v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bellows/Bellows.csproj" />
+  </ItemGroup>
+
+</Project>

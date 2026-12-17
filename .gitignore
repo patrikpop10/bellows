@@ -1,0 +1,12 @@
+bin/
+obj/
+artifacts/
+.feed/
+*.user
+.vs/
+.idea/
+BenchmarkDotNet.Artifacts/
+TestResults/
+.publish/
+bench-artifacts/
+*.binlog

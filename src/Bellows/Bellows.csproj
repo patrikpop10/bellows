@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Bellows core: NATS-compatible protocol, routing, transport, runtime (docs/DESIGN.md §4).
+       Ships as a classlib today; the server exe host + bench CLI arrive at M1, split out when
+       packaging needs it. -->
+  <PropertyGroup>
+    <RootNamespace>Bellows</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="AnvilSharp.Toolkit" />
+    <!-- G2/G3 generators land with wire structs (M1) and map keys (M2); wired in from day one
+         so the analyzer package install story stays verified (DESIGN.md B1). -->
+    <PackageReference Include="AnvilSharp.Toolkit.CodeGen"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>
