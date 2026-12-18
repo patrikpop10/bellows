@@ -110,7 +110,7 @@ public class ServerTests
             int hits = 0;
             uint sid = client.Subscribe("tail.subj", _ => Interlocked.Increment(ref hits));
             client.Publish("tail.subj");
-            await WaitUntil(() => Volatile.Read(ref hits) == 1);
+            Assert.True(await WaitUntil(() => Volatile.Read(ref hits) == 1), "first delivery never arrived");
             client.Unsubscribe(sid);
             client.Publish("tail.subj");
             await Task.Delay(150);
@@ -171,7 +171,8 @@ public class ServerTests
             var client = await ConnectAsync(server);
             Assert.Equal(1, Volatile.Read(ref server.Stats.ActiveConnections));
             await client.DisposeAsync();
-            await WaitUntil(() => Volatile.Read(ref server.Stats.ActiveConnections) == 0);
+            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.ActiveConnections) == 0),
+                "server connection did not retire after client close");
         }
     }
 
@@ -183,7 +184,7 @@ public class ServerTests
         // counter incremented — the delivery is counted, not silently swallowed.
         var server = await StartServerAsync(engine, new ServerConfig
         {
-            MaxPendingMsgs = 32,
+            MaxPendingMsgs = 16,
             MaxPendingBytes = 8 * 1024,
         });
         await using (server)
@@ -191,19 +192,24 @@ public class ServerTests
             await using var pub = await ConnectAsync(server);
             await using var sub = await ConnectAsync(server);
             int got = 0;
-            sub.Subscribe("slow.test", _ => Interlocked.Increment(ref got));
-            await WaitUntil(() => server.HasMatchingSubscriptions("slow.test"), 2000);
+            // Sleepy handler alone does NOT saturate: loopback kernel buffers absorb a small
+            // flood faster than the writer drains, so ring/budget never trip and delivery is
+            // merely late (M4: reactor inline-writev flaked this at ~20%). Deterministic shape:
+            // flood_bytes (8 MiB) ≫ kernel socket buffers + ring + budget combined.
+            sub.Subscribe("slow.test", _ => { Interlocked.Increment(ref got); Thread.Sleep(50); });
+            Assert.True(await WaitUntil(() => server.HasMatchingSubscriptions("slow.test"), 2000),
+                "sub registration never visible to the router");
 
-            var payload = new byte[1024];
-            for (int i = 0; i < 400; i++) // ≫ 32-frame ring: saturation guaranteed
+            var payload = new byte[4096];
+            for (int i = 0; i < 2_000; i++) // ≫ ring(16): saturation guaranteed once buffers fill
                 pub.Publish("slow.test", payload);
 
-            await WaitUntil(() => Volatile.Read(ref server.Stats.SlowConsumerCloses) >= 1, 3000);
+            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.SlowConsumerCloses) >= 1, 3000),
+                "ring saturation did not trigger a slow-consumer close");
             // deliveries stop being accepted the moment the policy fires:
             int settled = Volatile.Read(ref got);
             await Task.Delay(200);
-            Assert.True(Volatile.Read(ref server.Stats.SlowConsumerCloses) >= 1);
-            Assert.True(settled < 400, "silent-drop regression: subscriber consumed the entire flood");
+            Assert.True(settled < 1_500, $"silent-drop regression: subscriber consumed {settled}/2000 of a saturated flood");
             Assert.Equal(0L, server.Pool.Outstanding); // the dropped-overflow buffer + drain released everything
         }
     }
@@ -243,10 +249,11 @@ public class ServerTests
             $"native block leak: {blocksBefore} -> {NativeBlock.LiveBlocks}");
     }
 
-    private static async Task WaitUntil(Func<bool> condition, int timeoutMs = 3000)
+    private static async Task<bool> WaitUntil(Func<bool> condition, int timeoutMs = 3000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;
         while (!condition() && Environment.TickCount64 < deadline)
             await Task.Delay(20);
+        return condition();
     }
 }

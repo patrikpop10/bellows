@@ -499,10 +499,14 @@ internal sealed class Conn : IDeliveryTarget
                     continue;
                 }
 
-                // park protocol (B11, Dekker): publish intent THEN recheck — producers enqueue
-                // first and only then read _wake, so a wakeup can never be lost.
+                // park protocol (B11): publish intent THEN recheck. The store MUST be a full
+                // fence (lock xchg): on x86 a plain volatile store followed by the ring load is
+                // the classic un-fenced Dekker — the load can complete while our store still
+                // sits in the store buffer, and the producer's _wake read (after ITS publish)
+                // sees null. Both sides then sleep with work queued: the M4 freeze (probe4
+                // repro, 65 536 = ringCap × subs; reproduces on BCL, engine-independent layer).
                 var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                Volatile.Write(ref _wake, tcs);
+                Interlocked.Exchange(ref _wake, tcs);
                 if (DequeueDelivery(out long recheck))
                 {
                     Volatile.Write(ref _wake, null);

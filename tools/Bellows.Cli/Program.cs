@@ -277,7 +277,7 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                         Console.Error.WriteLine($"[t {sw.ElapsedMilliseconds / 1000:0}s] recv={Volatile.Read(ref received)}/{totalExpected} sent={Volatile.Read(ref sentCount)}/{msgs}");
                 }
             });
-            const int inflightWindow = 1024; // credit flow: pace producers to the writer's drain rate
+            int inflightWindow = o.TryGetValue("window", out string? win) && win is not null ? int.Parse(win) : 1_024; // credit flow: pace producers to the writer's drain rate
             // parallel publishers round-robin the index space; each conn pipelining independently
             var pubThreads = new List<Thread>();
             int nextIdx = 0;
@@ -291,15 +291,24 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                 // (M4 postmortem: this read as a delivery freeze with zero server backlog)
                 self.Flush();
                 var spinDeadline = Environment.TickCount64 + 3000;
-                // bound in-flight ACTUAL publishes (not pre-fetched indices — 16 publishers
-                // racing a shared counter could all wait past the window: self-deadlock)
-                while (Volatile.Read(ref received) + inflightWindow * subConns < Volatile.Read(ref sentCount) * subConns)
+                // bound in-flight PER RING, not aggregate: pacing on Σreceived lets one lagging
+                // subscriber spend the entire window in ITS ring (cap 4096), tripping B10's
+                // slow-consumer close and wedging conservation on the dead tail (M4 postmortem).
+                while (true)
                 {
+                    int minSeen = int.MaxValue;
+                    for (int k = 0; k < perConn.Length; k++)
+                    {
+                        int v = Volatile.Read(ref perConn[k]);
+                        if (v < minSeen) minSeen = v;
+                    }
+                    if (Volatile.Read(ref sentCount) - minSeen <= inflightWindow)
+                        break;
                     if (Environment.TickCount64 > spinDeadline)
                     {
                         Console.Error.WriteLine($"stalled at sent={Volatile.Read(ref sentCount)} received={Volatile.Read(ref received)}/{totalExpected} perConn=[{string.Join(",", perConn)}]");
                         if (embedded is not null)
-                            Console.Error.WriteLine($"server: delivered={embedded.Stats.Delivered} active={embedded.Stats.ActiveConnections} slow={embedded.Stats.SlowConsumerCloses} perr={embedded.Stats.ProtocolErrorCloses} outstanding={embedded.Pool.Outstanding} subs={embedded.LiveSubscriptions}");
+                            Console.Error.WriteLine($"server: delivered={embedded.Stats.Delivered} active={embedded.Stats.ActiveConnections} slow={embedded.Stats.SlowConsumerCloses} perr={embedded.Stats.ProtocolErrorCloses} ctrlDrops={embedded.Stats.ControlFrameDrops} outstanding={embedded.Pool.Outstanding} subs={embedded.LiveSubscriptions}");
                             Console.Error.WriteLine(embedded?.ReactorDump() ?? "");
                         Environment.Exit(3);
                     }

@@ -219,7 +219,7 @@ addendum for the reactor lands before merge, toolkit-style.)
 | **M1 — BWP spec + codec** ✅ | `docs/PROTOCOL.md` (normative v0 + frozen §12 vectors), G2 wire structs + frame codec both directions, handshake/ping/close, `Bellows.Client` core (connect/sub/pub/request over TCP), golden corpus + GenGoldens tool | ✅ 96 unit (29 wire + 8 live loopback); 100 k-iter fuzz caught a u32→int gate bypass (§17); AOT smoke: real handshake + echo + MsgBuf (50/50); codec 13 ns encode / 8 ns decode / 0 B |
 | **M2 — Loopback echo** ✅ | `IConnTransport`/`SocketTransport`, `Server` + `Conn` (ByteRing read side, MpMcRing delivery, refcounted native `MsgBuf` pool), full frame plumbing with negotiated limits, `bell serve/sub/pub/req/ping/bench` CLI | ✅ 96 unit incl. live loopback + auth paths; leak canary green (`LiveBlocks` diff + pool debt); `bell bench` round-trips — 190 k msg/s JIT / 333 k msg/s from the AOT binary itself (§18) |
 | **M3 — Router core** ✅ | `InternTable` (arena + SwissTable, tokens pre-interned per alias), COW `RoutingSnapshot` (exact `FlatMap` + wildcard trie + stable queue-group objects), cross-conn `MsgBuf` fan-out via per-target rings, tail-unsub, DUPLICATE/MAX closes, `HasMatchingSubscriptions` probe, writer burst coalescing | ✅ **1.46 M deliveries/s** (256 B loopback, ×4 fan-out, 8 publishers, conservation exact, p50 2.2 ms); 117 unit incl. churn/trie/queue/slow-consumer-policy suites; AotSmoke 52/52 incl. live router (§19) |
-| **M4 — Backpressure + I/O decision** | slow-consumer policy (`CLOSE` on ring saturation, B10); B5(a)-vs-(b) bake-off incl. writev/affinity spike; limits/config polish | ADR recorded here with benchmark table; aggregate ≥5 M msg/s on the winning engine; `gnatsd` measured as external reference yardstick (same box) |
+| **M4 — Backpressure + I/O decision** ✅ | slow-consumer policy locked (B10, both engines); epoll reactor engine (Native bindings, SO_REUSEPORT workers, writev gather, eventfd wakes, optional pinning); cross-engine `IDeliveryTarget` seam; client `PublishBatched/Flush` + `SubscribeRaw` lanes; engine-parameterized suite; bake-off vs BCL and gnatsd | ADR recorded §20: **BCL stays default, reactor ships opt-in** (+25–30 % at pipeline depth, Linux-only, ≤1 KiB within 1.2× of gnatsd, 2.4× behind at 256 B fan-out — §8's ≥5 M aggregate gate **missed**, best cell 3.85 M/s exact, full tables `docs/BENCHMARKS.md`); 126 unit incl. 9 reactor cells; AotSmoke 56/56 (§20) |
 | **M5 — Ops surface** | `/varz`+`/healthz` mini-HTTP; stats/histograms (B15); graceful drain (client-visible `CLOSE`, client auto re-subscribes on reconnect); systemd/operability notes | soak 12 h: RSS flat, zero LiveBlocks drift, p99 stable |
 | **M6 — Hardening & 1.0-rc** | fuzz soak (both codecs), 10 k-connection churn stress, weak-memory review of reactor/claim-bit protocol, bench report committed, README/USAGE for server+client+CLI | full CI matrix (ISA-masked codec paths included), AOT publish, hot path 0 B/msg, JIT↔AOT interop green |
 
@@ -517,3 +517,124 @@ Findings & deviations:
 - **`Subscribe` wire-race surfaced in tests, not prod logic:** multi-connection tests must wait on
   `HasMatchingSubscriptions` before publishing (probe, don't count — `LiveSubscriptions >= n` was
   satisfied by stale subs from the previous churn round).
+
+---
+
+## 20. M4 outcome notes (I/O bake-off, freeze postmortem, engine ADR, verified on this machine)
+
+Shipped: `Transport/Native` (libc `LibraryImport` surface: socket/accept4/recv/send/writev/epoll_*/
+eventfd/affinity — all `Pack=4`-correct struct layouts), `Transport/ReactorServer` (N workers,
+per-worker **SO_REUSEPORT** listener, port probe, optional core pinning), `Transport/ReactorWorker`
+(epoll LT conns + ET eventfd, non-blocking notify stack with overflow-scan, per-event fault
+isolation, auth-deadline sweep), `Transport/ReactorConn` (sync session mirroring `Conn`'s protocol
+semantics: recv straight into `ByteRing`, control frames as ring items, `writev` gather with
+held/partial state, owner-executed policy closes); `ServerConfig.Engine/WorkerCount/PinWorkers`
+behind the `IDeliveryTarget` seam so the router fan-outs identically to both engines; client
+`PublishBatched/Flush` (ordering: control frames flush pending first) + `SubscribeRaw/OnRawDelivery`
+zero-alloc lane; `ServerStats` cache-line padding; `MsgBufPool` 8-striped free lists + steal;
+engine-parameterized `ServerTests` (126 = 117 + 9 reactor cells, Linux-guarded via `TheoryData`);
+AotSmoke epoll section (56/56 under NativeAOT); bench `--engine/--workers/--pin/--subject/
+--pub-conns/--sub-conns/--window`, ingest mode, dedicated publisher threads, per-ring credit pacing.
+
+Measured (i9-12900K, loopback, out-of-process clients, exact conservation — full tables
+`docs/BENCHMARKS.md`): best cell **3,851,709 deliveries/s** (epoll w8+pin, 256 B, 16s/16p,
+deep window); BCL best 3,267,974 (64 B, 8s/8p); ingest ceiling ~2.8 M msg/s. gnatsd 2.10.22
+yardstick (its own unpaced client): 9.43 M aggregate (256 B, 16×16), 3.70 M (1 KiB, 16×16).
+
+### B16 ADR — engine default (the B5 decision gate)
+
+**Decision: `BclAsync` remains the default engine; `EpollReactor` ships as a documented opt-in**
+(`bell serve --engine epoll --workers N [--pin]`). Rationale, all measured:
+
+1. The §8 gate (≥5 M aggregate on the winning engine) was **missed** — best cell 3.85 M. The gap
+   is pipeline-wide (client publish cost, per-ring pacing, cross-worker fan-out), not engine-bound.
+2. At parity conditions (window 1024, 16×16, 256 B) the engines are within noise (3.05 vs 2.94 M);
+   the reactor's real win is **pipeline depth**: +16 % when the credit window grows (3.32→3.85 M),
+   which BCL does not convert (flat/slightly down) — the `writev`-gather + no-async-state-machine
+   theory of B5b, confirmed but not decisive.
+3. The reactor is Linux-only, and its weak-memory discipline has not had the M6 review pass
+   (DESIGN §6 required an app-level memory-model section before an engine flips default — written
+   below instead, §20 findings; formalize at M6).
+4. The freeze postmortem (§20 below) touched every layer of the reactor; it is now locked by
+   parameterized tests + the embedded repro, but the honest maturity claim is "spike, well tested",
+   not "prod". Flip in M6 only if it earns it there.
+
+### The M4 freeze — four stacked causes (a week of "lost wakes" was never one bug)
+
+Symptom family: 16×16 runs froze with constant counters, ~65k deliveries in the probe
+(ring-cap × subs), 7/8 reactor workers with frozen tick counters; "heap corruption" SIGABRTs
+earlier in the week were the same hunt wearing masks. Resolved causes, each independently
+proven and fixed:
+
+1. **`stackalloc IOVec` size ≠ fill bound** (65 vs 256): 3 KB stack clobber — the week's random
+   stalls/abort menagerie. One constant now (`257/256`). Banked: shared bound or nothing.
+2. **`EpollEvent` packing**: glibc's 12-byte `epoll_event` needs `Pack=4`; default packing put
+   `data@8` — every fd decoded garbage, silently. Banked: P/Invoke struct layouts get a
+   `sizeof` assert test, not a comment.
+3. **`MsgBuf` header drift** (striping patch): `Acquire` wrote the refcount header at `block+16`
+   while consumers read `handle-16..` → `Release` decremented the *neighbor's* refcount →
+   double-frees. The `Pool.Outstanding` leak canary is what finally caught it. Banked: re-read
+   diffs when touching two coupled invariants in one patch.
+4. **The freeze itself** (post-checkpoint, all four layers):
+   a. `QueueControl`'s owner-thread retry loop called `FlushDeliveries()` until `TryEnqueue`
+      succeeded — self-sustaining deadlock: the EAGAIN'd backlog is drained by `EPOLLOUT`, which
+      needs the spinning thread back in `epoll_wait`. Now bounded; dropped frames still tear down
+      via `_policyDead → Die → FIN`.
+   b. Foreign-thread `QueueClose` ran the whole frame machinery (including unconditional
+      `_worker.Notify`) while the owner sat in `Die()`'s gate-wait — duplicate pushes, stack
+      churn, freeze signature. Now policy is two intent fields (`_pendingCloseReason`,
+      `_policyDead`) executed **by the owner** inside its flush loop.
+   c. `QueueControl` enqueued outside the mini-epoch gate → CLOSE buffers landed in
+      already-drained rings (`Outstanding=2` — the exact count of the two policy CLOSEs); and
+      owner-thread gate re-entrancy (`EnqueueRemote → QueueClose → … → Die()` spinning on its
+      own counter) was a latent self-deadlock. Gate is now **foreign-only** (owner chains are
+      already serialized with the owner-only `Die`) and every enqueue path checks `_ringDead`
+      under it.
+   d. **The harness lied**: both "engines froze" partly because pacing metered *aggregate*
+      in-flight (`Σreceived`) against *per-connection* ring caps. One lagging subscriber could
+      legally fill its ring → correct B10 slow-consumer close → the dead tail made conservation
+      unsatisfiable forever, indistinguishable from a lost wake. `min`-per-conn pacing fixed the
+      bench; the same flaw made `RingSaturation` flaky (a 400×1 KiB flood does not saturate when
+      loopback socket buffers hold ~2.5 MB — the reactor's inline `writev` outran the budget
+      check; deterministic shape: flood bytes ≫ kernel buffers + ring + budget).
+
+Additionally found by code audit (not a repro cause, fixed anyway): BCL `WriteLoopAsync` parked
+with a plain `Volatile.Write(_wake)` before re-checking the ring — an un-fenced Dekker, legal
+to lose a wake on x86-TSO; now `Interlocked.Exchange`. The reactor's equivalent handshake
+(`Interlocked.Exchange(_notified)` before the drain-guard dequeue) was audited correct.
+
+### Findings bank (fold the next one's review here first)
+
+1. Blocking the reactor thread in ANY fallback (`SendInlineBlocking`, unbounded spin, spin-push)
+   converts one slow socket into a worker-wide freeze. Intent-flags + bounded attempts + self-heal
+   via `EPOLLOUT`/eventfd is the only legal shape. Reactor threads must return to `epoll_wait`.
+2. `Pool.Outstanding` + `NativeBlock.LiveBlocks` are the real debugging tools of this milestone —
+   every "corruption" theory died in front of them. Instrument accounting before suspecting races.
+3. A frozen `Tick` counter distinguishes "stuck in handler" from "lost wake" instantly; worker/
+   conn heartbeat counters cost one interlocked add and saved hours. Same lesson as §19's
+   `WriterLaps`.
+4. Benchmark harnesses are test systems: pace against the same granularity the policy enforces
+   (per-ring, not aggregate); flush-before-measure batched bytes; verify conservation, not totals.
+5. Kernel socket buffers (~2.5 MB loopback) are hidden slack in every "saturation" test design —
+   size floods against buffers + ring + budget, not just ring.
+6. Stable-C# rules (no `nint`/pointers in async, no `await` in `unsafe`) cost nothing at this
+   scale: `long` handles + sync `unsafe` helpers is a workable discipline for the whole reactor.
+7. `pkill -f X` matches the killing shell; `grep -c` breaks `&&` chains; a background `pkill`
+   pattern inside its own kill-line kills the session's next steps. Compose commands as if the
+   shell is an adversary (it is a shared process table).
+8. Two agents on one worktree (the parallel handover) is survivable but merges invariants across
+   heads silently — checkpoint commits before hand-offs, and re-read the tree, not the memo.
+
+### Deviations from plan
+
+- §7's M4 gate text assumed the reactor must clear 5 M to flip the default; §6.4's fallback
+  (BCL default + measured opt-in delta) is what landed — recorded as B16 above rather than as a
+  miss. §8's "within 2× of gnatsd" is amended to: **within 1.2× at ≥1 KiB payloads; 2.4× behind
+  at 256 B 16×16 fan-out; ingest ~2.8 M vs gnatsd's unpaced 4–5.8 M offered-rate cells — numbers
+  printed both ways, benchmark-report style** (§1's own rule).
+- The M4 reactor memory-model addendum (§6: "a `docs/memory-model.md` addendum for the reactor
+  lands before merge") is deferred to M6 with the weak-memory review (the reactor stays opt-in,
+  so nothing prod-shaped merges without it). The Dekker handshakes proven above (§20.d, item "
+  additionally found") are the seed content for that document.
+- `HasMatchingSubscriptions` (probe, not ack) extended with `LiveSubscriptions` count gating in
+  the bench — the wire stays NATS-comparable (no SUB ack), consumers wait on visibility.

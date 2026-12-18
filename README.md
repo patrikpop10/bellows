@@ -9,18 +9,19 @@ protocol with per-connection subject aliasing: once a subject is `REG`'d, publis
 fixed header + payload; routing never parses strings. Zero GC on the hot path, bounded memory by
 construction, single native binary, no runtime install.
 
-**Status:** M3 ✅ — the router: COW snapshot (SwissTable exact match + wildcard trie over
-pre-interned tokens), queue groups, cross-connection `MsgBuf` fan-out — measured
-**1.46 M deliveries/s** on 256 B loopback (p50 2.2 ms), conservation exact, all green under
-NativeAOT (117 tests + 52/52 AOT smoke). Next: M4 backpressure + I/O bake-off (DESIGN.md §7).
+**Status:** M4 ✅ — the I/O bake-off: BCL stays default; a Linux `epoll`/`writev` reactor engine
+ships opt-in (`--engine epoll --workers N --pin`, +16 % at pipeline depth, best cell
+**3.85 M deliveries/s** exact-conservation; gnatsd yardstick and full tables in
+`docs/BENCHMARKS.md`). Slow-consumer policy (B10) locked on both engines. 126 tests dual-engine,
+56/56 AOT smoke. Next: M5 ops surface (DESIGN.md §7).
 
 ## Quick start
 
 ```bash
 dotnet build Bellows.slnx -c Release
-dotnet test tests/Bellows.Tests -c Release            # 117 tests incl. live loopback integration
+dotnet test tests/Bellows.Tests -c Release            # 126 tests, both engines, live loopback
 dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && \
-  ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 52/52 incl. live sockets
+  ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 56/56 incl. epoll engine
 ```
 
 Requires the .NET 11 SDK; NativeAOT on Linux needs clang.
@@ -47,13 +48,14 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `src/Bellows/Protocol/Wire` | `FrameReader`, `Frames` codec (G2 headers), `WireBuffer`, `Goldens` | ✅ M1 (13 ns encode / 8 ns decode / 0 B) |
 | `src/Bellows/Routing` | `InternTable` + COW `Router` (exact map + wildcard trie + queue groups) | ✅ M3 (1.56 M deliveries/s) |
 | `src/Bellows.Client` | `BellowsClient`: handshake, alias-cached pub, sub, request, ping | ✅ M1 core |
-| `src/Bellows/Transport` | `IConnTransport` seam + `SocketTransport` (epoll variant: M4 bake-off) | ✅ M2 |
+| `src/Bellows/Transport` | `IConnTransport` seam + `SocketTransport` (BCL, default) + **epoll/eventfd reactor engine** (opt-in, B16 ADR) | ✅ M2–M4 |
 | `src/Bellows/Runtime` | `Server`, `Conn` (rings + writer claim-wake), `MsgBufPool` (native refcounted buffers) | ✅ M2 |
 | `src/Bellows/Protocol/FrameParser` | NATS text parser — reference/bridge seed (DESIGN §15) | archived M0 |
 | `tools/Bellows.GenGoldens` | regenerates §12 wire vectors | ✅ M1 |
 | `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench` (fan-out: `--pub-conns/--sub-conns`) | ✅ M2–M3 |
-| `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, **live handshake + ring echo + MsgBuf pool** | ✅ 50/50 |
+| `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** | ✅ 56/56 |
 | `bench/` | BDN harness + WireBench | ✅ M1 |
+| `docs/BENCHMARKS.md` | M4 bake-off tables (engine matrix, ingest ceilings, gnatsd yardstick, freeze postmortem map) | ✅ M4 |
 
 ## Roadmap (docs/DESIGN.md §7)
 
@@ -63,7 +65,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | ~~M1~~ ✅ | BWP spec + codec + client SDK core + loopback handshake gate |
 | ~~M2~~ ✅ | Server skeleton: `SocketTransport`, connection lifecycle on rings, full `REG/SUB/PUB/DELIVER` plumbing, `bell pub/sub/bench` CLI |
 | ~~M3~~ ✅ | Router core: COW registry, wildcard trie, queue groups, `MsgBuf` fan-out — 1.56 M deliveries/s achieved |
-| M4 | Backpressure tuning; BCL-vs-epoll I/O bake-off — ≥5 M msg/s aggregate gate |
+| ~~M4~~ ✅ | Backpressure locked; BCL-vs-epoll bake-off + gnatsd yardstick — B16 ADR: BCL default, reactor opt-in (best cell 3.85 M/s exact) |
 | M5 | Ops: config, `/varz`, `/healthz`, graceful drain |
 | M6 | Hardening (fuzz soak, churn, JIT↔AOT interop), 1.0-rc |
 

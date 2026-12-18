@@ -377,7 +377,11 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
     {
         if (Volatile.Read(ref _ringDead) != 0 || IsClosed)
             return false;
-        Interlocked.Increment(ref _gate);
+        // gate fences REMOTE enqueuers against Die()'s drain; owner-thread calls are already
+        // serialized with the owner-only Die, and must not wait on their own counter (the inline
+        // WakeOwner flush below can reach Die through the policy/degenerate-socket branches)
+        bool foreign = !IsOwnerThread();
+        if (foreign) Interlocked.Increment(ref _gate);
         try
         {
             // policy-dead = closing: refuse new deliveries WITHOUT touching the rings, or every
@@ -412,7 +416,7 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
         }
         finally
         {
-            Interlocked.Decrement(ref _gate);
+            if (foreign) Interlocked.Decrement(ref _gate);
         }
     }
 
@@ -618,10 +622,9 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
     private void QueueControl<T>(ControlEncode<T> encode, T state)
     {
         // size generously then encode; control frames are tiny and rare (conn-rate).
-        // NEVER block the worker: on a saturated ring, drain inline (same thread) and retry BOUNDED;
-        // if still full the frame is dropped — teardown follows via _policyDead/Die,
-        // which the peer observes as FIN. (A blocking Send here starved every conn on the
-        // worker: uniform 16-conn freeze — DESIGN §20.)
+        // NEVER block the worker: enqueue attempts are bounded on both lanes; a dropped frame
+        // still tears down via _policyDead → Die → FIN, which the peer observes. (The original
+        // unbounded inline-drain loop here was the M4 freeze's primary mechanism — DESIGN §20.)
         byte[] tmp = ArrayPool<byte>.Shared.Rent(2048);
         try
         {
@@ -633,40 +636,46 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
             encode(ref bw, state);
             MsgBuf.SetLength(buf, (int)bw.Position);
             MsgBuf.AddRef(buf);
-            // OWNER DEADLOCK (M4 postmortem): spinning here forever was a self-sustaining stall —
-            // EAGAIN'd backlog is only drained by EPOLLOUT, and EPOLLOUT needs this thread back in
-            // epoll_wait. Both branches are bounded now; a dropped frame still yields teardown
-            // (_policyDead → Die → FIN) and the ring self-heals on the next event.
-            int spins = 0;
-            bool enqueued = _delivery.TryEnqueue((nuint)buf);
-            while (!enqueued)
+            // gate = remote-holder epoch (see EnqueueRemote): only foreign threads take it, so an
+            // owner-thread chain (EnqueueRemote → QueueClose → here → flush → Die) never waits on
+            // its own counter. Foreign enqueue is fenced against Die()'s drain by gate-zero.
+            bool foreign = !IsOwnerThread();
+            if (foreign) Interlocked.Increment(ref _gate);
+            try
             {
-                if (IsOwnerThread())
+                if (Volatile.Read(ref _ringDead) != 0 || IsClosed)
                 {
-                    FlushDeliveries(); // NEVER from a foreign thread: _outq/_held are owner-owned.
-                    // Owner retries only need to outlast a foreign claim-vs-publish window (µs);
-                    // past that the EAGAIN'd backlog is only drained by EPOLLOUT, which requires
-                    // THIS thread back in epoll_wait — spinning longer is a self-sustaining stall.
-                    if (++spins > 2_000)
-                        break;
+                    _server.Pool.Release(buf);
+                    return;
                 }
-                else
+                int spins = 0;
+                // OWNER: one attempt, no inline flush (no nested flush state, no self-gate wait).
+                // On failure the frame is dropped — a CLOSE still tears down via _policyDead → Die
+                // → FIN, and _pendingCloseReason re-queues it via QueueControlNow once drained.
+                // FOREIGN: bounded spin outlasts a transient full-ring moment; drop is the same
+                // policy fallback.
+                bool enqueued = _delivery.TryEnqueue((nuint)buf);
+                while (!enqueued && foreign)
                 {
                     if (++spins > 20_000)
                         break;
                     Thread.SpinWait(32);
+                    enqueued = _delivery.TryEnqueue((nuint)buf);
                 }
-                enqueued = _delivery.TryEnqueue((nuint)buf);
+                if (enqueued)
+                {
+                    Interlocked.Increment(ref _deliveryDepth);
+                    Interlocked.Add(ref _pendingBytes, len);
+                }
+                else
+                {
+                    _server.CountControlDrop();
+                    _server.Pool.Release(buf);
+                }
             }
-            if (enqueued)
+            finally
             {
-                Interlocked.Increment(ref _deliveryDepth);
-                Interlocked.Add(ref _pendingBytes, len);
-            }
-            else
-            {
-                _server.CountControlDrop();
-                _server.Pool.Release(buf);
+                if (foreign) Interlocked.Decrement(ref _gate);
             }
             if (IsOwnerThread())
                 FlushDeliveries(); // owner: residual backlog is covered by the EPOLLOUT arm
