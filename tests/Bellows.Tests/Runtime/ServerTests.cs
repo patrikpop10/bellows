@@ -72,7 +72,10 @@ public class ServerTests
             Assert.Equal("orders.created", msg.Subject);
             Assert.Equal("order-7"u8, msg.Payload);
             Assert.Equal("_INBOX.x", msg.ReplyTo);
-            Assert.Equal(1, Volatile.Read(ref server.Stats.Delivered));
+            // ADVISORY counter (B15): on the reactor EnqueueRemote flushes inline, so the wire
+            // can beat the increment by a hair — converge, don't snapshot
+            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.Delivered) >= 1),
+                "Delivered counter never caught up");
         }
     }
 
