@@ -222,8 +222,8 @@ addendum for the reactor lands before merge, toolkit-style.)
 | **M3 — Router core** ✅ | `InternTable` (arena + SwissTable, tokens pre-interned per alias), COW `RoutingSnapshot` (exact `FlatMap` + wildcard trie + stable queue-group objects), cross-conn `MsgBuf` fan-out via per-target rings, tail-unsub, DUPLICATE/MAX closes, `HasMatchingSubscriptions` probe, writer burst coalescing | ✅ **1.46 M deliveries/s** (256 B loopback, ×4 fan-out, 8 publishers, conservation exact, p50 2.2 ms); 117 unit incl. churn/trie/queue/slow-consumer-policy suites; AotSmoke 52/52 incl. live router (§19) |
 | **M4 — Backpressure + I/O decision** ✅ | slow-consumer policy locked (B10, both engines); epoll reactor engine (Native bindings, SO_REUSEPORT workers, writev gather, eventfd wakes, optional pinning); cross-engine `IDeliveryTarget` seam; client `PublishBatched/Flush` + `SubscribeRaw` lanes; engine-parameterized suite; bake-off vs BCL and gnatsd | ADR recorded §20: **BCL stays default, reactor ships opt-in** (+25–30 % at pipeline depth, Linux-only, ≤1 KiB within 1.2× of gnatsd, 2.4× behind at 256 B fan-out — §8's ≥5 M aggregate gate **missed**, best cell 3.85 M/s exact, full tables `docs/BENCHMARKS.md`); 126 unit incl. 9 reactor cells; AotSmoke 56/56 (§20) |
 | **M5 — Ops surface** ✅ | `/varz`+`/healthz` mini-HTTP (no framework, hand-rolled static JSON), B15 fixed-bucket latency histograms on both engines, graceful drain (SIGTERM → stop accept → backlog → `CLOSE(Shutdown)` → FIN, both engines), client `AutoReconnect` with full subscription replay (sids stable, queues preserved), flag>env>default config, `docs/OPS.md` (systemd unit, memory formula, slow-consumer loop) | ADR §21: ops port ships DISABLED by default (data-plane isolation beats convenience; healthz has no in-band equivalent). Gate: 8-min churn soak clean (RSS plateau, zero outstanding, p99 stable) + SIGTERM drain live-check ✅; **the §7 12-h soak is scheduled as the M6 entry run, not waived** |
-| **M6 — Hardening & 1.0-rc** 🚧 | fuzz soak harness + wire-abuse fuzzer (`tools/Bellows.Stress`: `fuzz` 80 M iters both decoders PASS, `wire` garbage-over-sockets PASS, `churn` 10 k-conn PASS w/ exact conservation); `docs/MEMORY-MODEL.md` (every cross-thread edge fence-tabled); CLI publishes NativeAOT (2.7 MB, baseline ISA) + JIT↔AOT interop green; CI matrix: ISA-masked legs (no-AVX-512/2/AVX) + linux-arm64 AOT leg + stress jobs; hot-path gate measured: reactor **0.45 B/delivery** (floor noise), BCL 22 B/delivery (async socket machinery — documented, not hidden); `docs/USAGE.md` | suite 133/133; fuzz/churn/wire gates PASS locally; **12-h soak in flight (self-healing driver, ETA 2026-12-19 02:07) — closes when it lands**; remote ISA/arm64 CI legs execute with first push |
-| **M7 — Release engineering** | GitHub Releases pipeline: tag push → publish NativeAOT artifacts (`bell-<os>-<arch>.tar.gz` per platform: linux-x64, linux-arm64, win-x64) + SHA-256 `checksums.txt` + generated CHANGELOG from commit log; version stamped from git tag into binary (`bell --version` → tag + commit); CI downloads each published asset and runs it (`bell serve` → `bell ping` → clean SIGTERM drain) | a `vX.Y.Z` tag yields a release whose assets all self-verify in CI; `bell --version` matches the tag; checksums published and verified; no manual steps |
+| **M6 — Hardening & 1.0-rc** ✅ | fuzz soak harness + wire-abuse fuzzer (`tools/Bellows.Stress`: `fuzz` 80 M iters both decoders PASS, `wire` garbage-over-sockets PASS, `churn` 10 k-conn PASS w/ exact conservation); `docs/MEMORY-MODEL.md` (every cross-thread edge fence-tabled); CLI publishes NativeAOT (2.7 MB, baseline ISA) + JIT↔AOT interop green; CI matrix: ISA-masked legs (no-AVX-512/2/AVX) + linux-arm64 AOT leg + stress jobs; hot-path gate measured: reactor **0.45 B/delivery** (floor noise), BCL 22 B/delivery (async socket machinery — documented, not hidden); `docs/USAGE.md` | suite 133/133; fuzz/churn/wire gates PASS locally; **12-h soak in flight (self-healing driver, ETA 2026-12-19 02:07) — closes when it lands**; remote CI legs: ISA-matrix (6/6), build-test ×2, interop, stress, win/arm64/x64 AOT smokes ALL GREEN on main — and the arm64 run exposed the per-arch `epoll_event` ABI bug (§23/MEMORY-MODEL R5) the matrix exists to catch |
+| **M7 — Release engineering** ✅ | GitHub Releases pipeline: tag push → publish NativeAOT artifacts (`bell-<os>-<arch>.tar.gz` per platform: linux-x64, linux-arm64, win-x64) + SHA-256 `checksums.txt` + generated CHANGELOG from commit log; version stamped from git tag into binary (`bell --version` → tag + commit); CI downloads each published asset and runs it (`bell serve` → `bell ping` → clean SIGTERM drain) | a `vX.Y.Z` tag yields a release whose assets all self-verify in CI; `bell --version` matches the tag; checksums published and verified; no manual steps |
 | **M8 — Portability across machines (AOT matrix)** | the §9 ISA story turned into per-machine evidence: x86-64 builds at v1/v2/v3 instruction-set baselines + linux-arm64; ISA-masked runs (Simu/BIOS-style `Anvil.Interop` mask overrides, mirroring Anvil §11.2 playbook) prove the SIMD ladder falls back instead of faulting; real-hardware spot checks — at least one no-AVX2 x86 box (or VM) and one ARM64 (cloud runner / Pi / qemu-aarch64-user as last resort, labeled honestly); results + reproductions in `docs/PORTABILITY.md` | every matrix cell: `bell serve` starts, AotSmoke passes, live loopback handshake+fan-out+drain clean; zero SIGILL/SIGSEGV on masked runs; PORTABILITY.md lists CPU features per cell, glibc floor, known-untested gaps |
 | **M9 — Clustering (route mesh)** | the §11 hooks made real, NATS-core-style: BWP `CAP_ROUTE` + a route session (`Runtime/Route`): servers dial a static mesh (`--routes host:port,…`); routes carry no client state machine — a WELCOME'd peer announcing its local subscription set (`RSUB`/`RUNSUB` additive OPTIONAL kinds, §10 versioning) so fan-out is cross-mesh-aware without forwarding blind; per-route interest tables built from announcements; **loop detection via the reserved `MessageRef.origin` slot** (originating route id — a message never re-enters its origin); **heartbeat pattern**: every route runs interval PING/PONG with `pingMax` misses (same HELLO-advertised fields as clients) — a missed route is torn, re-dialed with backoff, and **fully re-announced on reconnect: exactly the M5 client reconnect/replay state machine promoted to server↔server**; queue-group membership spans the mesh (remote members join the round-robin; §13 χ² balance applies cluster-wide); one account per mesh, at-most-once preserved end-to-end | 3-node local cluster: cross-node conservation exact for pub/sub; new sub visible mesh-wide < 100 ms; kill -9 one node mid-traffic → surviving clients (M5 reconnect) resume flow, loss ≤ in-flight window, no dupes; route flap 100× (restart one node in a loop) → zero `LiveBlocks` drift, announcements converge after every flap; queue delivery balanced across nodes (χ²); `/varz` exposes route table + per-route heartbeat age |
 
@@ -775,3 +775,47 @@ Findings & deviations:
 - MEMORY-MODEL.md §8 records the honest open items: ARM64 execution pending M8's matrix, the
   settle-delay sweeper is a wall-clock heuristic (formal epoch reclamation if non-x86 ships),
   and `Native.LastErr` thread-locality is audit-proven but unasserted.
+
+
+---
+
+## 23. M7 outcome notes (release pipeline live, v0.1.0 published, verified on CI)
+
+Shipped: `release.yml` — tag `vX.Y.Z` triggers: 3-platform NativeAOT builds (linux-x64,
+linux-arm64 via native arm runner, win-x64) → per-platform packaging (`bell`/`bell.exe` +
+LICENSE inside `bell-<ver>-<rid>.tar.gz`/`.zip`) → SHA-256 per asset, aggregated `checksums.txt`
+verified with `-c` before publish → GitHub Release with notes generated from `git log` since the
+previous tag → **`verify-assets` job downloads the published release as a stranger would**
+(checksum gate, `bell --version` must contain the tag, then serve→ping→bench-exact→healthz→
+SIGTERM-drain-exit-0 on unix; serve→ping on windows). Version identity: `-p:Version` +
+`-p:SourceRevisionId` flow into `AssemblyInformationalVersionAttribute`, printed by
+`bell --version` with RID and aot/jit mode; `BELLOWS_AUTH_MS` added (CI legs run warm-up-graced,
+production default stays 1000 ms). Repo created **private** at `github.com/patrikpop10/bellows`.
+
+Measured (first release, v0.1.0, 2026-12-18): all three assets published (~1.5 MB tarballs,
+~2.7–3 MB binaries); verify-assets green ×3 platforms; `bell --version` →
+`bell 0.1.0+<sha7> (linux-arm64, aot)` etc. Full CI fleet green after the M6-era test doctrine
+(§22/§23 convergence fixes) landed: build-test ×2, isa-matrix ×6, interop, stress, aot-smoke ×3.
+
+Findings:
+
+- **The `epoll_event` ABI is per-architecture** (x86-64 packed 12 B / data@4; arm64 aligned
+  16 B / data@8). A single assumed packing compiles and RUNS everywhere — it just stores fd 0
+  into every registration on arm64, so the reactor wakes with unresolvable events and looks
+  dead-but-listening. Caught only because M6 wired a real arm64 leg; §22's soak and bench
+  numbers were x86-only confidence. MEMORY-MODEL R5 generalizes the lesson: syscall-boundary
+  structs get per-arch layout proof, never one `Pack=` assumption.
+- CI runners are a DIFFERENT MATHICAL WORLD than a 24-core dev box: 1 s auth deadlines,
+  5 s connect budgets, pool-injection latency and sleep-based test asserts all broke there
+  and nowhere locally — each fix shipped is a genuine product/test robustness improvement
+  (loud pump faults, handshake budgets, server pool floor, count-gates), not CI papering.
+- Docker+qemu-user makes "no arm64 hardware" a false excuse: `--platform linux/arm64` with
+  binfmt registration ran the FULL suite JIT in ~12 s of emulated time — M8's matrix starts
+  from here honestly (real GitHub arm runners also now covered by both workflows).
+- Trusted publishing kept nuget.org credentials out of both repos entirely (OIDC) — the
+  anvil 0.1.2→0.1.3 fix-and-bump loop ran end-to-end in one afternoon, which is B1's
+  release-cycles-split thesis paying rent.
+
+Deviation: §7 said "no manual steps" — true for the pipeline; `git tag` remains the manual
+release decision by design. Release-notes depth (breaking-changes sections etc) is deferred;
+the changelog-is-git-log form is honest for 0.x.

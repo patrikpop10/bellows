@@ -9,12 +9,13 @@ protocol with per-connection subject aliasing: once a subject is `REG`'d, publis
 fixed header + payload; routing never parses strings. Zero GC on the hot path, bounded memory by
 construction, single native binary, no runtime install.
 
-**Status:** M6 🚧 (hardening, gates mostly green) — 80 M-iteration fuzz soak PASS, 10 k-connection
-churn PASS with exact fan-out math, wire-abuse PASS, CLI publishes NativeAOT (2.7 MB) with
-JIT↔AOT interop green, reactor hot path measured at 0.45 B/delivery, `docs/MEMORY-MODEL.md` +
-`docs/USAGE.md` landed, CI matrix extended (ISA-masked legs, arm64, stress, interop). Only the
-12-h soak is still running. 133 tests. Previous: M5 ops surface, M4 bake-off (BCL default, epoll
-opt-in, 3.85 M/s best cell, `docs/BENCHMARKS.md`); roadmap M7-M9 (releases, portability, clustering).
+**Status:** M7 ✅ — `v0.1.0` ships on GitHub Releases: NativeAOT binaries for linux-x64,
+**linux-arm64**, win-x64 (~1.5 MB archives), SHA-256 `checksums.txt`, version stamped in-binary
+(`bell --version`) — CI downloads its own published assets and runs them as the gate.
+Previous: M6 hardening (10 k-conn churn ✅, 80 M-iter fuzz ✅, wire-abuse ✅, memory-model review,
+ISA-masked CI matrix — 12-h soak finishing formally) and M5 ops surface. Suite 133/133 incl.
+arm64; benchmarks in `docs/BENCHMARKS.md` (best cell 3.85 M deliveries/s exact, gnatsd measured).
+Next: M8 portability matrix → M9 clustering (route mesh + heartbeat liveness) — DESIGN.md §7/§15.
 
 ## Quick start
 
@@ -25,7 +26,9 @@ dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && \
   ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 56/56 incl. epoll engine
 ```
 
-Requires the .NET 11 SDK; NativeAOT on Linux needs clang.
+Requires the .NET 11 SDK; NativeAOT on Linux needs clang. Or skip the build entirely —
+release binaries: `gh release download v0.1.0 -R patrikpop10/bellows -p 'bell-*'` (verify with
+`sha256sum -c checksums.txt`; run the extracted `./bell serve`).
 
 ## Client usage (works today, JIT or AOT)
 
@@ -72,8 +75,8 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | ~~M3~~ ✅ | Router core: COW registry, wildcard trie, queue groups, `MsgBuf` fan-out — 1.56 M deliveries/s achieved |
 | ~~M4~~ ✅ | Backpressure locked; BCL-vs-epoll bake-off + gnatsd yardstick — B16 ADR: BCL default, reactor opt-in (best cell 3.85 M/s exact) |
 | ~~M5~~ ✅ | Ops: `/varz`+`/healthz`, latency histograms, graceful drain, client auto-reconnect, systemd docs — 12-h soak scheduled as M6 entry |
-| M6 🚧 | Hardening: fuzz soak (80 M ✅), 10 k-conn churn ✅, wire abuse ✅, memory-model review ✅, JIT↔AOT interop ✅ — 12-h soak in flight |
-| M7 | Release engineering: GitHub Releases (AOT binaries per platform, checksums, version-in-binary, CI runs its own artifacts) |
+| M6 🚧 | Hardening: fuzz soak (80 M ✅), 10 k-conn churn ✅, wire abuse ✅, memory-model review ✅, JIT↔AOT interop ✅ — 12-h soak in flight, closes M6 formally |
+| ~~M7~~ ✅ | Releases: tag → AOT binaries ×3 platforms + checksums, CI verifies its own published assets; repo private; `bell --version` stamped — v0.1.0 live |
 | M8 | Portability: AOT across machines — ISA baselines (x86-64 v1/v2/v3, arm64), masked-fallback proofs, `docs/PORTABILITY.md` |
 | M9 | Clustering: NATS-style route mesh — `CAP_ROUTE`, subscription announcements, origin-slot loop filter, route heartbeat PING/PONG + reconnect-and-re-announce (M5 replay state machine, server-grade), mesh-wide queue groups |
 
