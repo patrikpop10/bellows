@@ -537,8 +537,9 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
 #if BELL_TRACE_WRITER
                     Console.Error.WriteLine($"[w] conn#{ConnId} fd={_fd} arm OUT outq={_outq.Count} held={_heldPtr != 0} pending={_pendingBytes}");
 #endif
-                    var ev = new Native.EpollEvent { Events = Native.EpollIn | Native.EpollOut, Data = (ulong)(uint)_fd };
-                    int rc = Native.EpollCtl(_worker.Epfd, Native.EpollCtlMod, _fd, &ev);
+                    var ev = stackalloc byte[Native.EpollAbi.Stride];
+                    Native.EpollAbi.Set(ev, Native.EpollIn | Native.EpollOut, (ulong)(uint)_fd);
+                    int rc = Native.EpollCtl(_worker.Epfd, Native.EpollCtlMod, _fd, ev);
                     _wantsOut = true;
 #if BELL_TRACE_WRITER
                     Console.Error.WriteLine($"[w] conn#{ConnId} arm OUT rc={rc} err={Native.LastErr} outq={_outq.Count}");

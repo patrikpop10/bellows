@@ -137,6 +137,17 @@ demand proof.
 the field is `volatile`-read via property, set once at start before any foreign enqueue is
 possible (workers start pre-listener). ✔
 
+## 7b. Native-ABI footgun (M6, arm64): per-architecture struct layouts at the syscall boundary
+
+`struct epoll_event` is NOT portable: x86-64 kernel ABI = 12 B packed (data@4); arm64/generic-ABI
+ports = 16 B natural (data@8). A single `Pack=4` struct compiled for both silently zeroes the
+`data` word on arm64 (kernel reads u64 at +8, beyond our +4..12 field) — the reactor's epoll
+registrations then carry fd=0 and the engine "goes deaf" with healthy-looking syscalls (rc=0,
+events arrive — wrong). Rule (R5): any struct crossing a SYSCALL boundary gets per-arch layout
+verification (probe9 pattern: raw byte slots + `EpollAbi.Stride/DataOffset` selected from
+`ProcessArchitecture`), never a single assumed packing. sizeof/offsetof asserts in unit tests
+cover only the CLR's view of the struct — the kernel's view differs by architecture.
+
 ## 8. Open items (before non-x86 or reactor-default)
 
 1. **Execute** the suite + stress harness on real ARM64 (M8 matrix includes a full `dotnet test`

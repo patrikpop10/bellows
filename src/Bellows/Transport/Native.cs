@@ -39,13 +39,28 @@ internal static unsafe partial class Native
         public long Zero;
     }
 
-    /// <summary>glibc's struct epoll_event is PACKED: events@0 (4B) + data@4 (8B) = 12 bytes.
-    /// Default packing would put data@8 and break every fd decode (M4 reactor bug #1).</summary>
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    public struct EpollEvent
+    /// <summary>The kernel's struct epoll_event ABI is PER-ARCHITECTURE (probe9, M6): x86-64 is
+    /// historically 12 bytes packed (data@4); arm64 and the other generic-ABI ports are 16 bytes
+    /// with natural alignment (data@8). A single Pack=4 struct silently stores data=0 on arm64 —
+    /// accept events fire with fd 0 and the reactor goes deaf (CI caught exactly this).
+    /// So: raw byte slots sized by EpollAbi.Stride, fields read/written at the arch offsets.</summary>
+    internal static class EpollAbi
     {
-        public uint Events;
-        public ulong Data;                   // we pack fd (low 32) + kind (high 32)
+        public static readonly int Stride =
+            System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                is System.Runtime.InteropServices.Architecture.X64 or System.Runtime.InteropServices.Architecture.X86
+                ? 12 : 16;
+        public static readonly int DataOffset = Stride == 12 ? 4 : 8;
+
+        public static unsafe void Set(void* slot, uint events, ulong data)
+        {
+            *(uint*)slot = events;
+            for (int b = 4; b < DataOffset; b++) ((byte*)slot)[b] = 0; // pad for 16B layout
+            *(ulong*)((byte*)slot + DataOffset) = data;
+        }
+
+        public static unsafe uint GetEvents(void* slot) => *(uint*)slot;
+        public static unsafe ulong GetData(void* slot) => *(ulong*)((byte*)slot + DataOffset);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -92,10 +107,10 @@ internal static unsafe partial class Native
     public static partial int epoll_create1(int flags);
 
     [LibraryImport("libc", EntryPoint = "epoll_ctl", SetLastError = true)]
-    public static partial int EpollCtl(int epfd, int op, int fd, EpollEvent* ev);
+    public static partial int EpollCtl(int epfd, int op, int fd, void* ev);
 
     [LibraryImport("libc", EntryPoint = "epoll_wait", SetLastError = true)]
-    public static partial int EpollWait(int epfd, EpollEvent* events, int maxevents, int timeoutMs);
+    public static partial int EpollWait(int epfd, void* events, int maxevents, int timeoutMs);
 
     [LibraryImport("libc", SetLastError = true)]
     public static partial int eventfd(uint initval, int flags);

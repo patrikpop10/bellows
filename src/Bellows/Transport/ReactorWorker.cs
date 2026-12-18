@@ -30,7 +30,7 @@ internal sealed unsafe class ReactorWorker : IDisposable
     // mean 64k un-woken conns (impossible at this scale) — spin rather than ever lose a wake
     private readonly LockFreeStack<int> _notify = new((uint)NotifyCapacity);
     private readonly NativeBlock _eventBuf;
-    private readonly Native.EpollEvent* _events;
+    private readonly byte* _eventBytes; // EpollAbi.Stride-sized slots (per-arch epoll_event ABI)
     private Thread? _thread;
     private int _epfd = -1, _eventfd = -1, _listener = -1;
     public int Epfd => _epfd;
@@ -44,8 +44,8 @@ internal sealed unsafe class ReactorWorker : IDisposable
     {
         _server = server;
         _index = index;
-        _eventBuf = NativeBlock.Alloc((nuint)(MaxEvents * sizeof(Native.EpollEvent)));
-        _events = (Native.EpollEvent*)_eventBuf.Pointer;
+        _eventBuf = NativeBlock.Alloc((nuint)(MaxEvents * Native.EpollAbi.Stride));
+        _eventBytes = (byte*)_eventBuf.Pointer;
     }
 
     public void Start(IPEndPoint bind)
@@ -95,15 +95,17 @@ internal sealed unsafe class ReactorWorker : IDisposable
 
     private void Register(int fd, uint events, ulong kind)
     {
-        var ev = new Native.EpollEvent { Events = events, Data = (kind << 32) | (uint)fd };
-        if (Native.EpollCtl(_epfd, Native.EpollCtlAdd, fd, &ev) != 0)
+        var ev = stackalloc byte[Native.EpollAbi.Stride];
+        Native.EpollAbi.Set(ev, events, (kind << 32) | (uint)fd);
+        if (Native.EpollCtl(_epfd, Native.EpollCtlAdd, fd, ev) != 0)
             throw new InvalidOperationException($"epoll_ctl ADD failed: {Native.LastErr}");
     }
 
     public void Modify(int fd, uint events)
     {
-        var ev = new Native.EpollEvent { Events = events, Data = (ulong)(uint)fd }; // conn kind = 0
-        Native.EpollCtl(_epfd, Native.EpollCtlMod, fd, &ev);
+        var ev = stackalloc byte[Native.EpollAbi.Stride]; // conn kind = 0
+        Native.EpollAbi.Set(ev, events, (ulong)(uint)fd);
+        Native.EpollCtl(_epfd, Native.EpollCtlMod, fd, ev);
     }
 
     /// <summary>Any thread: a delivery landed for a conn owned by THIS worker.</summary>
@@ -144,7 +146,7 @@ internal sealed unsafe class ReactorWorker : IDisposable
         {
             Interlocked.Increment(ref Tick);
             int timeout = HasPendingAuth() ? 100 : 1000;
-            int n = Native.EpollWait(_epfd, _events, MaxEvents, timeout);
+            int n = Native.EpollWait(_epfd, _eventBytes, MaxEvents, timeout);
             if (n < 0)
             {
                 if (Native.LastErr == Native.EINTR)
@@ -156,8 +158,9 @@ internal sealed unsafe class ReactorWorker : IDisposable
             {
               try
               {
-                ulong data = _events[i].Data;
-                uint events = _events[i].Events;
+                void* slot = _eventBytes + (nint)i * Native.EpollAbi.Stride;
+                ulong data = Native.EpollAbi.GetData(slot);
+                uint events = Native.EpollAbi.GetEvents(slot);
                 int kind = (int)(data >> 32);
                 int fd = (int)(uint)data;
 
@@ -217,6 +220,7 @@ internal sealed unsafe class ReactorWorker : IDisposable
 
     private void AcceptLoop()
     {
+        var evBuf = stackalloc byte[Native.EpollAbi.Stride]; // loop-invariant: reused per accept
         while (!_stop)
         {
             int fd = Native.accept4(_listener, null, null, Native.SOCK_NONBLOCK);
@@ -224,8 +228,8 @@ internal sealed unsafe class ReactorWorker : IDisposable
                 return; // EAGAIN (or error — spike: stop accepting on error)
             int one = 1;
             Native.setsockopt(fd, Native.SolSocket, Native.TcpNoDelay, (byte*)&one, 4);
-            var ev = new Native.EpollEvent { Events = Native.EpollIn, Data = (ulong)(uint)fd };
-            if (Native.EpollCtl(_epfd, Native.EpollCtlAdd, fd, &ev) != 0)
+            Native.EpollAbi.Set(evBuf, Native.EpollIn, (ulong)(uint)fd);
+            if (Native.EpollCtl(_epfd, Native.EpollCtlAdd, fd, evBuf) != 0)
             {
                 Native.close(fd);
                 continue;
