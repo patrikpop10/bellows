@@ -78,7 +78,7 @@ internal sealed unsafe class ReactorServer : IDisposable
         }
         var bound = new Native.SockAddrIn();
         int bl = sizeof(Native.SockAddrIn);
-        if (GetSockName(fd, &bound, &bl) != 0)
+        if (Native.GetSockName(fd, &bound, &bl) != 0)
         {
             Native.close(fd);
             throw new InvalidOperationException("getsockname failed");
@@ -89,12 +89,11 @@ internal sealed unsafe class ReactorServer : IDisposable
 
     private static uint ToU32Loopback() => 0x0100007F; // 127.0.0.1 in host byte order on LE
 
-    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "getsockname")]
-    private static extern int GetSockName(int fd, Native.SockAddrIn* addr, int* len);
-
     public string DumpStates()
     {
         var sb = new System.Text.StringBuilder();
+        for (int i = 0; i < _workers.Length; i++)
+            sb.Append($"[worker {i}] tick={_workers[i]?.Tick}\n");
         foreach (var w in _workers)
             w?.DumpStates(sb);
         return sb.ToString();

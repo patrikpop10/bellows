@@ -246,12 +246,21 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                 }
             }
 
-            // §6: no SUB ack on the wire — wait until routing actually sees the subscriptions
-            if (embedded is not null && !ingestOnly)
+            // §6: no SUB ack on the wire — wait until routing actually sees the subscriptions.
+            // Embedded: exact probe. Out-of-process: no server introspection here, so settle
+            // long enough for SUB frames to register before publishing (conservation depends on it).
+            if (!ingestOnly)
             {
+                if (embedded is not null)
+                {
                     var readyDeadline = Environment.TickCount64 + 10_000;
-                while (!ingestOnly && !embedded.HasMatchingSubscriptions(subject) && Environment.TickCount64 < readyDeadline)
-                    await Task.Delay(5);
+                    while (embedded.LiveSubscriptions < subClients.Count && Environment.TickCount64 < readyDeadline)
+                        await Task.Delay(5);
+                }
+                else
+                {
+                    await Task.Delay(250);
+                }
             }
 
             byte[][] payloads = new byte[msgs][];
@@ -264,6 +273,8 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                     try { await Task.Delay(2000, tickCts.Token); } catch { return; }
                     if (embedded is not null)
                         Console.Error.WriteLine($"[t {sw.ElapsedMilliseconds / 1000:0}s] recv={Volatile.Read(ref received)}/{totalExpected} delivered={embedded.Stats.Delivered} out={embedded.Pool.Outstanding} subs={embedded.LiveSubscriptions}\n{embedded.ReactorDump()}");
+                    else
+                        Console.Error.WriteLine($"[t {sw.ElapsedMilliseconds / 1000:0}s] recv={Volatile.Read(ref received)}/{totalExpected} sent={Volatile.Read(ref sentCount)}/{msgs}");
                 }
             });
             const int inflightWindow = 1024; // credit flow: pace producers to the writer's drain rate
@@ -273,8 +284,12 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
             var extraPubs = new List<BellowsClient>();
             for (int px = 1; px < pubConns; px++)
                 extraPubs.Add(await BellowsClient.ConnectAsync(ep, new ClientOptions()));
-            void PaceOrFail()
+            void PaceOrFail(BellowsClient self)
             {
+                // unflushed batch bytes are NOT in flight — flush own conn first, or the ghost
+                // tail (up to 63 msgs × pubConns) inflates sentCount and the window never opens
+                // (M4 postmortem: this read as a delivery freeze with zero server backlog)
+                self.Flush();
                 var spinDeadline = Environment.TickCount64 + 3000;
                 // bound in-flight ACTUAL publishes (not pre-fetched indices — 16 publishers
                 // racing a shared counter could all wait past the window: self-deadlock)
@@ -305,7 +320,7 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                     pub.PublishBatched(subject, p);
                     Interlocked.Increment(ref sentCount);
                     if ((i & 63) == 63) pub.Flush(); // amortize syscalls across the batched client
-                    if (!ingestOnly) PaceOrFail();
+                    if (!ingestOnly) PaceOrFail(pub);
                 }
             }
             // Fan publishers across DEDICATED threads — never the thread pool: pool threads busy
@@ -324,8 +339,9 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
                         payloads[i] = p;
                         sendTicks[i] = Stopwatch.GetTimestamp();
                         worker.PublishBatched(subject, p);
+                        Interlocked.Increment(ref sentCount);
                         if ((i & 63) == 63) worker.Flush();
-                        if (!ingestOnly) PaceOrFail();
+                        if (!ingestOnly) PaceOrFail(worker);
                     }
                     worker.Flush();
                 }) { IsBackground = true };
@@ -350,8 +366,7 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
             }
 
             try { await all.Task.WaitAsync(TimeSpan.FromSeconds(60)); }
-            finally { tickCts.Cancel(); }
-            long totalMs = sw.ElapsedMilliseconds;
+            finally { tickCts.Cancel(); }            long totalMs = sw.ElapsedMilliseconds;
 
             Array.Sort(latencies);
             Console.WriteLine($"""
@@ -369,6 +384,7 @@ async Task<int> BenchAsync(Dictionary<string, string?> o)
     catch (TimeoutException)
     {
         Console.Error.WriteLine($"bench TIMEOUT: got {received}/{totalExpected} deliveries");
+        Console.Error.WriteLine($"  sent={Volatile.Read(ref sentCount)} perConn=[{string.Join(",", perConn)}]");
         exit = 1;
     }
     finally

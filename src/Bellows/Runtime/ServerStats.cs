@@ -37,5 +37,8 @@ public sealed class ServerStats
 
     public long AuthTimeouts;
     private long _pad9a, _pad9b, _pad9c, _pad9d, _pad9e, _pad9f, _pad9g;
+
+    public long ControlFrameDrops; // reactor: control frames dropped on saturated rings (bounded retry)
+    private long _pad10a, _pad10b, _pad10c, _pad10d, _pad10e, _pad10f, _pad10g;
 #pragma warning restore CS0169
 }

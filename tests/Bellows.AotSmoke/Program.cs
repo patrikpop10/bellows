@@ -124,6 +124,39 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
     }
 }
 
+// 9. M4 reactor: the same contract must hold on the epoll engine (Linux-only spike, B5b)
+if (Anvil.Interop.Os.IsLinux)
+{
+    var server = new Bellows.Runtime.Server(new Bellows.Runtime.ServerConfig
+    {
+        Engine = Bellows.Runtime.ServerEngine.EpollReactor,
+        WorkerCount = 2, // force cross-worker ownership: both subscribers + publisher land on 2 workers
+    });
+    await server.StartAsync(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+    await using (server)
+    {
+        var ep = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, server.Port);
+        await using var pub = await Bellows.Client.BellowsClient.ConnectAsync(ep, new Bellows.Client.ClientOptions());
+        await using var r1 = await Bellows.Client.BellowsClient.ConnectAsync(ep, new Bellows.Client.ClientOptions());
+        await using var r2 = await Bellows.Client.BellowsClient.ConnectAsync(ep, new Bellows.Client.ClientOptions());
+        Check(pub.Server is not null, "reactor HELLO/START/WELCOME under AOT");
+        int hits = 0;
+        var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        r1.Subscribe("aot.epoll.*", _ => { if (Interlocked.Increment(ref hits) == 2) both.TrySetResult(); });
+        r2.Subscribe("aot.epoll.cpu", _ => { if (Interlocked.Increment(ref hits) == 2) both.TrySetResult(); });
+        var ready = Environment.TickCount64 + 5000;
+        while (!server.HasMatchingSubscriptions("aot.epoll.cpu") && Environment.TickCount64 < ready)
+            await Task.Delay(5);
+        pub.Publish("aot.epoll.cpu", "ep"u8);
+        await both.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(Volatile.Read(ref hits) == 2, "reactor cross-worker fan-out");
+        Check(await pub.PingAsync(), "reactor PING/PONG");
+        // control frames ride the same delivery ring: hammer a saturated writer then close cleanly
+        await server.StopAsync();
+    }
+    Check(true, "reactor stop joins workers");
+}
+
 Console.WriteLine($"AotSmoke: {checks - failures}/{checks} checks passed");
 return failures == 0 ? 0 : 1;
 

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Anvil.Interop;
 using Anvil.Memory;
 using Bellows.Client;
 using Bellows.Protocol.Wire;
@@ -13,14 +14,27 @@ namespace Bellows.Tests.Runtime;
 /// M2 server tests: BWP handshake over real loopback sockets, ring-backed echo delivery,
 /// CLOSE-path enforcement, and the leak canary (DESIGN §7 M2 gate: "bell bench round-trips,
 /// leak canary green, CLOSE paths tested, auth-timeout enforced").
+/// M4 (§7 checklist item 5): parameterized over BOTH engines (B5 bake-off) — protocol behavior
+/// must be engine-independent. The epoll reactor is Linux-only, so its cells skip elsewhere.
 /// </summary>
 public class ServerTests
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(5);
 
-    private static async Task<Server> StartServerAsync(ServerConfig? cfg = null)
+    public static TheoryData<ServerEngine> Engines
     {
-        var server = new Server(cfg ?? new ServerConfig());
+        get
+        {
+            var data = new TheoryData<ServerEngine> { ServerEngine.BclAsync };
+            if (Os.IsLinux) // reactor spike is Linux-only (B5b); no cells elsewhere rather than skips
+                data.Add(ServerEngine.EpollReactor);
+            return data;
+        }
+    }
+
+    private static async Task<Server> StartServerAsync(ServerEngine engine, ServerConfig? cfg = null)
+    {
+        var server = new Server(cfg is null ? new ServerConfig { Engine = engine } : cfg with { Engine = engine });
         await server.StartAsync(new IPEndPoint(IPAddress.Loopback, 0));
         return server;
     }
@@ -29,10 +43,11 @@ public class ServerTests
         await BellowsClient.ConnectAsync(new IPEndPoint(IPAddress.Loopback, server.Port),
             new ClientOptions { ConnectTimeout = Patience, RequestTimeout = Patience, Token = token });
 
-    [Fact]
-    public async Task Handshake_WelcomeAdvertisesConfig()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task Handshake_WelcomeAdvertisesConfig(ServerEngine engine)
     {
-        var server = await StartServerAsync(new ServerConfig { ServerId = "test-node", MaxPayload = 65_536 });
+        var server = await StartServerAsync(engine, new ServerConfig { ServerId = "test-node", MaxPayload = 65_536 });
         await using (server)
         {
             await using var client = await ConnectAsync(server);
@@ -41,10 +56,11 @@ public class ServerTests
         }
     }
 
-    [Fact]
-    public async Task PubSub_RoundTrips_ViaRings()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task PubSub_RoundTrips_ViaRings(ServerEngine engine)
     {
-        var server = await StartServerAsync();
+        var server = await StartServerAsync(engine);
         await using (server)
         {
             await using var client = await ConnectAsync(server);
@@ -60,10 +76,11 @@ public class ServerTests
         }
     }
 
-    [Fact]
-    public async Task ManyMessages_StressTheDeliveryRing_AndLeaveNoDebt()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task ManyMessages_StressTheDeliveryRing_AndLeaveNoDebt(ServerEngine engine)
     {
-        var server = await StartServerAsync();
+        var server = await StartServerAsync(engine);
         await using (server)
         {
             await using var client = await ConnectAsync(server);
@@ -82,10 +99,11 @@ public class ServerTests
         }
     }
 
-    [Fact]
-    public async Task Unsub_StopsDelivery()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task Unsub_StopsDelivery(ServerEngine engine)
     {
-        var server = await StartServerAsync();
+        var server = await StartServerAsync(engine);
         await using (server)
         {
             await using var client = await ConnectAsync(server);
@@ -100,10 +118,11 @@ public class ServerTests
         }
     }
 
-    [Fact]
-    public async Task WrongToken_Closes_AuthFailed()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task WrongToken_Closes_AuthFailed(ServerEngine engine)
     {
-        var server = await StartServerAsync(new ServerConfig { AuthToken = "hunter2" });
+        var server = await StartServerAsync(engine, new ServerConfig { AuthToken = "hunter2" });
         await using (server)
         {
             var ex = await Assert.ThrowsAnyAsync<Exception>(
@@ -112,10 +131,11 @@ public class ServerTests
         }
     }
 
-    [Fact]
-    public async Task NoStart_AuthTimeout_Closes()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task NoStart_AuthTimeout_Closes(ServerEngine engine)
     {
-        var server = await StartServerAsync(new ServerConfig { AuthTimeoutMs = 250 });
+        var server = await StartServerAsync(engine, new ServerConfig { AuthTimeoutMs = 250 });
         await using (server)
         {
             using var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -141,10 +161,11 @@ public class ServerTests
         }
     }
 
-    [Fact]
-    public async Task ClientClose_StopsServerConnection_Cleanly()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task ClientClose_StopsServerConnection_Cleanly(ServerEngine engine)
     {
-        var server = await StartServerAsync();
+        var server = await StartServerAsync(engine);
         await using (server)
         {
             var client = await ConnectAsync(server);
@@ -154,12 +175,13 @@ public class ServerTests
         }
     }
 
-    [Fact]
-    public async Task RingSaturation_ClosesSlowConsumer_NeverSilentDrop()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task RingSaturation_ClosesSlowConsumer_NeverSilentDrop(ServerEngine engine)
     {
         // B10/§8 policy gate: an over-budget consumer gets CLOSE(SLOW_CONSUMER) with the
         // counter incremented — the delivery is counted, not silently swallowed.
-        var server = await StartServerAsync(new ServerConfig
+        var server = await StartServerAsync(engine, new ServerConfig
         {
             MaxPendingMsgs = 32,
             MaxPendingBytes = 8 * 1024,
@@ -186,14 +208,15 @@ public class ServerTests
         }
     }
 
-    [Fact]
-    public async Task LeakCanary_EverythingReturnsToZeroAfterTeardown()
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task LeakCanary_EverythingReturnsToZeroAfterTeardown(ServerEngine engine)
     {
         long blocksBefore = NativeBlock.LiveBlocks;
         int port;
         long poolChunks;
         {
-            var server = await StartServerAsync();
+            var server = await StartServerAsync(engine);
             await using (server)
             {
                 await using var client = await ConnectAsync(server);

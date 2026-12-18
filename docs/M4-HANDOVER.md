@@ -1,128 +1,151 @@
-# M4 Handover — Backpressure + I/O Bake-off (IN PROGRESS)
+# M4 Handover — Backpressure + I/O Bake-off (IN PROGRESS, paused at freeze investigation)
 
-> Written at the point context ran out. Repo: `/home/patrikpop/Documents/git/projects/bellows`
-> (standalone, consumes `AnvilSharp.Toolkit` 0.1.2 from NuGet). Anvil repo itself is untouched.
-> Design contract: `docs/DESIGN.md` (decisions B1–B15, outcome notes §16–§19). Protocol spec:
-> `docs/PROTOCOL.md` (BWP v0.1, normative).
+> Repo: `/home/patrikpop/Documents/git/projects/bellows`. Design contract: `docs/DESIGN.md`
+> (B1–B15, outcome notes §16–§19). Protocol: `docs/PROTOCOL.md` (BWP v0.1, normative).
+> Everything below §"current state" is COMMITTED (`5d1a103` M3, `6fb2475` M4 checkpoint);
+> the post-checkpoint freeze fixes are UNCOMMITTED working-tree changes — read §"before anything".
 
----
+## 0. Environment gotchas (learned the hard way, twice)
 
-## 1. Where things stand
+- **Never chain next steps through `grep -c`** — zero matches exits 1 and silently skips the rest
+  (`build | grep -c error; && next-step` = next-step never ran, then stale binaries produced
+  phantom bugs all session). Use `; ` separators and check `Build succeeded` explicitly.
+- **`pkill -f Bellows.Cli` matches the running shell's own command line** — kills the session's
+  next steps. Use `pkill -x Bellows.Cli`.
+- zsh: `$var` inside `for`/functions doesn't word-split — use `${=var}` or explicit args.
+- Background `nohup … &` servers in this harness DIE after the tool-command returns (sandbox
+  process-group reap). Foreground `timeout N cli serve …` stays up fine. Consequence:
+  **out-of-process A/B cells are unreliable here** — prefer `bench --embedded` (one process,
+  ticker + `ReactorDump`/`bcl-conn` introspection built in) or the probe harness (§"resume").
+- Machine: 24 cores, `strace -p` blocked (yama), gdb attaches but no managed symbols — effective
+  tools are: state dumps, `MALLOC_CHECK_=3`, `#if BELL_TRACE_*` builds, and process isolation.
 
-| Milestone | State | Commit |
-|---|---|---|
-| M0 scaffold + NATS-text parser (reference) | ✅ | `f530596` |
-| Protocol pivot → BWP (own binary wire, NATS-comparable semantics) | ✅ | `7b49273` |
-| M1 BWP spec + codec + client SDK + goldens | ✅ | `4c73dd0` |
-| M2 ring-backed server, MsgBuf pool, bell CLI | ✅ | `dceb7a9` |
-| M3 COW router (interning, trie, queue groups) | ✅ committed; stability re-verified (4 runs + 5 runs, 117/117 every time) | `5d1a103` |
-| **M4 backpressure + BCL-vs-epoll bake-off** | 🚧 **ALL WORK IS UNCOMMITTED — see §2** | — |
+## 1. Current state — verified this session
 
-M4 gate (DESIGN §7): ADR recorded with benchmark table; **≥5 M msg/s aggregate** on the winning
-engine; `gnatsd` measured as external yardstick (same box). Slow-consumer policy items largely DONE
-(landed with M3's fix; `RingSaturation_ClosesSlowConsumer_NeverSilentDrop` test locks it).
+- ✅ M0–M3 committed; M3 stability re-confirmed (9 clean full-suite runs of 117/117, plus 4+5
+  loop confirmations).
+- ✅ M4 checkpoint `6fb2475`: epoll reactor engine, padded ServerStats, striped+stealing MsgBufPool,
+  `IDeliveryTarget` seam, `ServerEngine` config, client `PublishBatched/Flush` + `SubscribeRaw/
+  OnRawDelivery` zero-alloc lane, bench `--engine/--workers/--pin/--subject/--pub-conns/--sub-conns
+  0(ingest)`, `HasMatchingSubscriptions` probe, heartbeat/dump introspection.
+- ✅ Test suite green (117/117) as of the last full run after the notify/policy fixes.
+- 📊 Bake-off numbers (loopback, 256 B, exact conservation where noted):
+  | config | BCL | EPOLL |
+  |---|---|---|
+  | ingest-only ceiling (8-16 conns, no subs) | — | ~1.5 M msg/s absorbed |
+  | 400k×8s, 8p (embedded) | 2.10 M/s ✅ exact | — |
+  | 500k×8s, 8p (remote-ish/embedded) | 2.20 M/s ✅ exact | 2.84 M/s ✅ exact (w16, 8s/8p out-of-proc) |
+  | 16s/16p | ~2–3 M/s (see freeze) | **4.03 M/s exact** (pre-client-batching), ~3.1–4 M/s range |
+  - Reactor ≈ +30–40% over BCL at parity; single-bench-process client overhead is now the co-limit.
+- 🛑 **OPEN BUG (the resume point): a delivery freeze at ~65k deliveries in the STANDALONE PROBE
+  (`/tmp/opencode/probe4`, in-process server, 16 subs × 1 pub thread)** — reproduced on BOTH
+  engines, so it is in the SHARED layers (client pumps / Router / pool handoff), not epoll-specific.
+  Also present in `bench --embedded` 8s/8p BCL (delivered froze at 578k == publishes×subs;
+  `out=0`, subs=8, no closes/errors — server idle-stalled, every frame it sent was received).
 
-## 2. Uncommitted M4 work (git status: modified + new files — DO NOT LOSE)
+## 2. The freeze — facts established (do not re-derive these)
 
-New files:
-- `src/Bellows/Transport/Native.cs` — libc LibraryImports: socket/bind/listen/accept4/recv/send/writev/read/close/setsockopt/epoll_create1/epoll_ctl/epoll_wait/eventfd/pthread_setaffinity. **`EpollEvent` MUST be `Pack=4` (12 bytes; data@4)** — default packing broke every fd decode (bug log §5.1).
-- `src/Bellows/Transport/ReactorServer.cs` — engine host: N workers each with own **SO_REUSEPORT** listener (kernel load-balances accepts); `ProbeFreePort` for Port=0; `TryPin` (pthread_setaffinity, `ServerConfig.PinWorkers`, default off); `DumpStates` introspection.
-- `src/Bellows/Transport/ReactorWorker.cs` — per-worker thread: epoll(LT for conns, ET for eventfd), eventfd wake, `LockFreeStack<int>` notify stack (deduped by conn `_notified` flag), auth-deadline sweep, per-event fault isolation. **Contains leftover unconditional Console.Error debug prints (`Run loop exited`, `epoll_wait failed`, `EVENT FAULT`, `FATAL`) — strip or guard before commit.**
-- `src/Bellows/Transport/ReactorConn.cs` — the sync session: recv straight into ByteRing, same protocol semantics as BCL `Conn` (Start/Reg/Sub/Unsub/Pub/Ping/Close), control frames queued as MsgBufs through the SAME delivery ring, `FlushDeliveries` = refill(512) → writev(stackalloc IOVec[257], ≤256/frame batch) → ConsumeWritten with held/partial state; `_notified` exchange protocol; mini-epoch `RetireDelivery`; `_shutdownAfterFlush` close ordering. **Debug bits to review before commit: `DebugState()`/`ReactorDump()` (keep — useful), `_deliveryDepth` counter (keep), `#if BELL_TRACE_*` blocks (fine, gated), `_pubTrace`.**
+1. Probe: `delivered == received` at all times, frozen at **65,536 = 4,096 × 16 subs** (ring cap ×
+   subs). Publisher thread alive, blocked in sync `Socket.Send` (server stopped reading its socket
+   ⇒ publisher throttled) — no, actually publishers throttled because delivered stopped growing ⇒
+   circular; the ROOT is: **writers stopped draining rings that still hold ~4,096 items each**.
+2. Frozen-connection dump fields at freeze: BCL (`pending=1.188 MB`, i.e. ring full-ish) and
+   reactor (`outq=0 wantsOut=0 notified=1 held=0 pending≈1.18 MB depth≈4.1–4.4k`) — **work queued,
+   consumer idle, wake claimed**. `slow=0 perr=0` ⇒ no policy fired; no EAGAIN (`wantsOut=0`,
+   arm-trace count = 0) ⇒ sockets were NOT backpressured when writers stopped.
+3. Both engines ⇒ suspect the shared wake protocol or the shared producer code path, NOT epoll.
+4. Ruled out this session (with evidence): `_notified` plain-write clobber (fixed to Exchange —
+   still froze), Notify-stack overflow spin (made non-blocking w/ overflow-scan — still froze),
+   foreign-thread flush corruption (policy-close redesigned to intent-fields — small config passes,
+   65k config still froze), harness TP starvation (probe has dedicated pub thread + SetMinThreads
+   equivalent environment, still froze), pool double-release (canaries never fired; header offset
+   bug WAS found+fixed — see §4), client handler cost (raw zero-alloc lane — still froze), bench
+   pacing self-deadlock (fixed to sentCount-based — probe has no pacing at all, still froze).
 
-Modified:
-- `src/Bellows/Runtime/Server.cs` — `ServerEngine { BclAsync, EpollReactor }`, `ServerConfig.Engine/WorkerCount/PinWorkers`; StartAsync dispatches; StopAsync joins reactor; `HasMatchingSubscriptions(string)` public probe (used by tests+bench: there is NO SUB ack on the wire — consumers must wait for registration visibility); `LiveSubscriptions`; `ReactorDump()`.
-- `src/Bellows/Runtime/ServerStats.cs` — NEW FILE: counters now **padded one cache line each** (false-sharing fix; old inline class removed from Server.cs).
-- `src/Bellows/Runtime/MsgBuf.cs` — free lists **striped 8/class** with thread-local stripe + **steal pass** before CarveChunk; long-handle surface.
-- `src/Bellows/Runtime/Conn.cs` — `IDeliveryTarget` interface (IsClosed/EnqueueRemote/RetireDelivery) so router fan-out works across engines; ring-full = slow-consumer close (restored); writer burst coalescing (256 frames / 256 KiB `_wbuf`).
-- `src/Bellows/Routing/Router.cs` — `IDeliveryTarget` targets; retire list keyed on it; `DisposeRetired`/`Dispose` (disposes live snapshot map).
-- `src/Bellows.Client/BellowsClient.cs` — **`Publish` (immediate, default — unchanged semantics) vs `PublishBatched` + `Flush()`** (64 KiB pending buffer, control frames auto-flush pending first = ordering); **`SubscribeRaw`/`OnRawDelivery`** zero-alloc delivery lane (no BellowsMessage/payload copies; used by bench); idempotent DisposeAsync.
-- `tools/Bellows.Cli/Program.cs` — bench flags: `--engine bcl|epoll`, `--workers N`, `--pin`, `--subject S`, `--pub-conns N`, `--sub-conns N` (0 = ingest-only mode), `--msgs`, `--size`; publishers on DEDICATED threads (never Task.Run — pool starvation, see §5.6); credit pacing `sentCount`-based (was index-based = self-deadlock, §5.5); stall diagnostics print `ReactorDump()`; `serve` accepts the same engine flags; `ThreadPool.SetMinThreads(128,128)` in bench.
-- `tests/Bellows.Tests/AssemblyInfo.cs` — `[assembly: CollectionBehavior(DisableTestParallelization = true)]` (shared global `NativeBlock.LiveBlocks` canary).
-- `docs/DESIGN.md` — M3 row marked ✅ (final numbers 1.46M in header; update when M4 lands), §19 exists; **§20 (M4 notes/ADR) NOT YET WRITTEN**.
-- `README.md` — M3 status.
+## 3. Top hypothesis for whoever resumes (untested)
 
-## 3. Measured numbers SO FAR (256 B, loopback, i9-class 24-core box)
+**A systematic LOST WAKE in the B11 park protocol shared by both engines**, triggered exactly when
+the ring first reaches capacity-ish depth. Both conn types park via:
+`_wake = tcs; recheck-dequeue; await; _wake = null;` and producers do `enqueue; Volatile.Read(_wake)?.TrySetResult()`.
+The suspicious sequence: writer drains a BATCH (512 frames / one writev), loops WITHOUT parking,
+producers keep filling; at some iteration the writer's `DequeueDelivery` returns false while an
+enqueue is mid-flight (Vyukov claim-CAS done, item-store/seq-publish NOT yet visible), writer sets
+`_wake`, rechecks — the not-yet-published item is invisible → writer parks; the producer (which
+published seq AFTER its `_wake` read... no — producer reads _wake AFTER publishing)... **verify the
+producer's read of `_wake` happens after the ring's release-publish, and that the writer's recheck
+happens after `_wake` store — one of these two orderings is the bug; add explicit `Thread.MemoryBar
+rier`-equivalent (`Volatile.Read/Write` on a shared counter) or a bounded re-poll before parking
+(20 spin-dequeues) as a test patch**. Also inspect: reactor `notified=1` at freeze ⇒ the last
+producer took the notify path ⇒ `Notify` pushed fd ⇒ eventfd write happened ⇒ owner never popped.
+**Check `DrainNotify`'s break condition `popped > NotifyCapacity`** — with NotifyCapacity=16384 and
+unconditional QueueControl notifies this CAN'T trip… but verify the overflow-scan flag path actually
+runs flushes (it was just added; the still-freezing probe binary at session end DID include it —
+unconfirmed).
 
-| Setup | Engine | Deliveries/s | Notes |
-|---|---|---|---|
-| ingest-only 16 pub conns, no subs | epoll | ~1.5 M msg/s absorbed | PUB path parse+route no-op ceiling |
-| 8p×8s, separate bench proc | **BCL** | 2.15 M/s exact | after stats padding + striping |
-| 8p×8s, separate bench proc | **epoll w16** | **2.84 M/s exact** | +32% over BCL |
-| 16p×16s, single bench proc | epoll w16 | **4.03 M/s exact** | BEFORE client batching |
-| embedded 16p×16s | epoll w8 | 🛑 freezes ~650–900k deliveries (ACTIVE BUG, §4) |
+Concrete resume steps:
+1. `dotnet build Bellows.slnx -c Release` (verify `Build succeeded`, don't grep-chain!).
+2. Reproduce in ~25 s: `cd /tmp/opencode/probe4 && timeout 60 dotnet run` → freezes at t=2s with
+   `delivered=received=65536` (BCL). `--epoll` same. Passes at 100 msgs×2 subs (probe4-era test).
+3. Shrink to minimal repro: subs=2 — find whether freeze needs ≥N conns (suspect ring-full first
+   occurrence vs steady state). Try `MaxPendingMsgs=64` — freeze should arrive at 64×subs.
+4. Apply test patch: in BOTH `Conn` and `ReactorConn`, replace park with `for (int spin=0; spin<50;
+   spin++) { if (DequeueDelivery(out p)) { send; goto continue_outer; } Thread.SpinWait(200); }`
+   before `await WhenAny`. If the spin-park makes the freeze vanish → CONFIRMED lost wake → design
+   the real fix (probably: producers `Volatile.Write` a `seqNo` after enqueue; parker compares
+   seqNo across the `_wake` store/recheck — classic ticket-based wake), then remove the spin.
+5. If the spin does NOT fix it: dump `MpMcRing` head/tail at freeze — anvil ring `TryDequeue`
+   may be mis-reporting empty under a specific state (it's the one library component in the chain
+   not yet instrumented; add `internal long DbgHead/DbgTail`).
 
-## 4. THE OPEN BUG (resume here first)
+## 4. Findings bank — fold into DESIGN.md §20 when M4 lands
 
-Embedded 16×16 epoll runs FREEZE: ticker shows constant `recv/delivered`, server dump shows all
-conns `outq=0 notified=? wantsOut=0` with one or two conns holding `depth=4171, notified=1,
-pending≈1.2 MB` — i.e. **items sit in a delivery ring whose wake is claimed but never serviced**.
-Client pumps in the SAME process as the server. Progress so far:
+1. **`EpollEvent` must be `Pack=4`** (12 B, data@4). Default packing shifted `Data` to offset 8;
+   every fd decode became garbage; event loop silently ignored everything.
+2. **`stackalloc IOVec[65]` + fill loop bounded 256 = 3 KB stack clobber.** This one bug
+   impersonated: heap corruption, SIGSEGVs in malloc, random worker deaths, notify loss, and
+   uniform freezes. Lesson banked: stackalloc size and fill bound must be ONE constant.
+3. **MsgBuf header drift**: striping patch moved Acquire's header writes into the payload region;
+   `Release` then decremented the PREVIOUS block's live refcounts → double-frees → glibc abort.
+   The header-before-payload invariant now has a comment at all three sites.
+4. **Stable-C# async rules** (C#15 compiler, no LangVersion=preview): no `nint/nuint`/pointer
+   expressions in async bodies, and NO AWAIT ANYWHERE IN AN `unsafe`-ANNOTATED CLASS. Pattern:
+   `long` handles across awaits; pointer work in SYNC methods/classes (`Native`, `MsgBuf`,
+   `Reactor*` are all sync-only; BCL `Conn` has NO unsafe annotation on the class).
+5. **Reactor threads never block** — every blocking fallback (SendInlineBlocking, Notify spin-push)
+   became a systemic freeze vector; replaced by intent-flags (`_pendingCloseReason`, `_policyDead`)
+   executed by the OWNER inside the flush loop, and non-blocking notify with overflow-scan.
+6. **Bench harness is a test system too**: shared-index pre-fetch pacing self-deadlock; Task.Run
+   publishers starving in-process pumps (dedicated threads + SetMinThreads); `--subject` required
+   for parallel bench processes (shared subject = cross-counted deliveries ≠ conservation bug).
+7. BCL-vs-epoll deltas measured so far (+30-40% epoll) come mainly from: no per-conn async state
+   machines, writev gather (no `_wbuf` staging copy), accept-owning workers (SO_REUSEPORT) —
+   consistent with B5's theory; final numbers pending the freeze fix.
 
-1. ~~`arm OUT`/`WRITABLE` traces: zero EAGAIN events~~ — not socket-buffer related.
-2. ~~`_notified` clear changed to `Interlocked.Exchange(0)`~~ (plain Volatile.Write(0) could
-   clobber concurrent claims) — **did not fix**.
-3. Bench harness fixes applied but the LAST VERIFICATION RUN WAS INCONCLUSIVE (250 s timeout,
-   no report line): `ThreadPool.SetMinThreads(128,128)`, pacing → `Thread.Sleep(0)` backoff,
-   publishers on dedicated threads, pacing against `sentCount` not pre-fetched indices.
+## 5. Remaining M4 checklist (from checkpoint plan, minus what's done)
 
-**Reproduce:** `dotnet run -c Release --project tools/Bellows.Cli -- bench --embedded --engine epoll --workers 8 --msgs 500000 --size 256 --sub-conns 16 --pub-conns 16` (watch `[t Ns]` lines + the fd dumps; compare against `--engine bcl` which completes).
+1. [ ] Fix §3 freeze; get probe + `bench --embedded` 16×16 to complete with conservation exact.
+2. [ ] Full A/B matrix (embedded is fine — one process, 24 cores; note it in the table): BCL,
+   epoll{w4,w8,w16}, epoll+pin × {4s/4p, 8s/8p, 16s/16p} × sizes {64B,256B,1KiB}; ingest-only rows;
+   p50/p99; slow-consumer activation row.
+3. [ ] gnatsd yardstick (download nats-server from GitHub releases; if blocked, say so in ADR).
+4. [ ] ADR: reactor default vs BCL default vs dual-engine; update `ServerConfig.Engine` default +
+   docs/§7 line + §20 outcome notes (use §4 bank).
+5. [ ] Reactor test coverage in the suite: engine-parameterized integration facts (handshake,
+   fan-out, tail, slow-close, leak canary) — Linux-only skip attribute for the reactor cases.
+6. [ ] `ServerStats`/`Conn` DEBUG members: `WriterLaps`/`Tick` heartbeats + DebugState/DumpStates —
+   KEEP (ops value) but drop the unconditional `Console.Error.WriteLine` debug prints in
+   `ReactorWorker.RunCore` (`Run loop exited`, `epoll_wait failed`, `EVENT FAULT`) and the
+   `#if`-less ticker prints in Program.cs ticker if noisy; convert leftover `getsockname` DllImport
+   → LibraryImport for consistency.
+7. [ ] AotSmoke: add epoll section (or document why not); README status; commit `M4: ...`.
+8. [ ] Pre-commit gate: full suite ×3, AOT publish + run (expect 52/52 or higher), bench report
+   in `docs/BENCHMARKS.md` (new file; mirror anvil's format — exact commands + full tables).
 
-**Ranked hypotheses to test next:**
-- (a) **Harness co-hosting still** (24-core box, 8 worker threads + 31 dedicated pub/spin threads + pumps): run the SAME config **out-of-process** (`bell serve --engine epoll --workers 16 &` then `bell bench --url ...`). If clean at 5 M+ → reactor is FINE, the "bug" is the harness; document and move on. ← **DO THIS FIRST.**
-- (b) Lost notify: add (guarded) trace inside `Notify()`/`DrainNotify()` for the frozen fd — is the push happening? is the pop happening? eventfd write EINTR?
-- (c) MpMcRing claim-vs-publish window: a producer CAS-claimed a slot then got descheduled before publishing the item; consumer sees empty; when producer later publishes, nobody wakes (the exchange already cleared). Fix path = flush-retry timer or re-arming check in `OnReadable` of the SAME conn (producers inline on owner thread: verify the inline `FlushDeliveries()` inside `WakeOwner` truly runs AFTER the publish-store — it does per code; but check the `Die()`/`_shutdownAfterFlush` interplay).
-- (d) Reentrancy hazard worth ruling out: `QueueClose → QueueControl → FlushDeliveries` runs inside `EnqueueRemote`'s gate-held section on the owner thread while outer flush state exists on `_outq` — audit call chains for double `ConsumeWritten` passes over `_outq[0]`.
+## 6. Assets on disk
 
-Once the freeze is resolved or exonerated: rerun matrix → §3 table final → §6 ADR → §7 cleanup → commit.
-
-## 5. Findings bank (hard-won; fold the relevant ones into DESIGN.md §20 at commit time)
-
-1. **`epoll_event` must be Pack=4** (12 B, data@4). Default 16 B layout → garbage fd decoding → silent nothing.
-2. **`stackalloc IOVec[65]` with `cnt < 256` loop bound** = 3 KB stack clobber → the "heap corruption"/SIGABRT/random-stall menagerie ALL WEEK. The fill bound and the stackalloc size must share ONE constant. (This single bug masqueraded as: pool corruption, notify loss, malloc crashes.)
-3. **MsgBuf header offset drift**: `Acquire` wrote the header at `block+16` (payload!) while every consumer reads `handle-16..` → `Release` decremented the PREVIOUS block's live refcount → double-frees. Keep header-before-payload as the single invariant; the striping patch introduced the drift — re-read diffs when touching both.
-4. **Reactor threads must never block**: blocking `SendInlineBlocking` fallback for control frames froze ALL conns on the worker (uniform-freeze signature). Control frames: enqueue via the ring, drain inline retry, drop-and-`_shutdownAfterFlush` as last resort.
-5. **Bench pacing deadlock**: 16 publishers pre-fetching from a SHARED index then waiting on `received ≥ i*subs` → all wait on each other past the window. Pace against actual `sentCount`, after publish.
-6. **Thread-pool starvation**: `Task.Run` publishers + `SpinWait` pacing starve the async pumps that must move `received` (also: the earlier BCL-era `DisableTestParallelization` lesson — shared global canaries need deterministic execution).
-7. LibraryImport/`DisableRuntimeMarshalling`: use LibraryImport (not DllImport) for struct-pointer P/Invokes (getsockname in the spike is DllImport — convert while you're there).
-8. BCL-side regression discipline: every reactor change re-run the FULL suite (117) — the BCL engine + router + pool are production path; the reactor is a spike until the ADR says otherwise.
-9. `dotnet build X | grep -c error` returns exit 1 on 0 errors — **do not `&&`-chain next steps on it** (caused several stale-binary false results this session; prefer `; ` separators + explicit checks).
-10. `pkill -f Bellows.Cli` matches your own shell command line — use `pkill -x Bellows.Cli`.
-11. This box: 24 cores, strace-attach blocked (yama), gdb has no managed symbols — the effective tools were: state dumps (`ReactorDump`/`DebugState`), `MALLOC_CHECK_=3`, #if-gated traces, and process isolation.
-
-## 6. Remaining M4 checklist (in order)
-
-1. [ ] Resolve/exonerate the §4 freeze (hypothesis (a) FIRST — out-of-process run).
-2. [ ] Full bake-off matrix, out-of-process clients, 1–2 runs per cell: {BCL, epoll w4/w8/w16, epoll w8+pin} × {4s/4p, 8s/8p, 16s/16s} × sizes {64B, 256B, 1KiB}; include ingest-only, latency percentiles, and a slow-consumer activation check.
-3. [ ] gnatsd yardstick: download `nats-server` (nats-io/nats-server releases, linux-amd64) + `natscli` if possible → `nats bench -m ... --size 256` on this box; if download blocked → record honestly in the ADR as "not measured here".
-4. [ ] **ADR decision (DESIGN §20)**: does `EpollReactor` become default? (Current data: +32% at equal scale, 4.03M single-process ceiling; must clear ≥5M aggregate gate for the claim, else keep BCL default, reactor = opt-in with measured delta.)
-5. [ ] Reactor test coverage: parameterize `ServerTests` over both engines (Linux-only skip attribute for reactor), incl. auth-timeout, slow-consumer, leak canary.
-6. [ ] AotSmoke: add an epoll-engine section if reactor survives.
-7. [ ] Cleanup: strip unconditional debug prints (keep `#if`-guarded), fix any stale comments, `docs/BENCHMARKS.md` NEW (mirror anvil's format: exact commands + full tables).
-8. [ ] Mark §7 M4 row ✅ + write §20 outcome notes (use §5 findings), README status bump.
-9. [ ] Commit M4 (one commit; message mirrors the M3 style: what shipped + numbers + findings).
-10. [ ] Re-run full suite ×3 + AOT publish/run as pre-commit gates.
-
-## 7. Standing facts for whoever continues
-
-- **Machine-learning rules the codebase enforces** (stable C#, no LangVersion=preview):
-  no `nint`/`nuint`/pointer expressions inside async methods, no `await` in `unsafe`-annotated
-  classes → async traffic uses `long` handles; pointer math lives in SYNC `unsafe` helpers
-  (`MsgBuf`, `Native`, staging). See DESIGN §18.
-- Ring discipline: read sizes from `ReserveContiguous(...).Length` (contiguous), never total Free;
-  defrag = snapshot-to-scratch + `Clear()` + restage (in-place moves REORDER wrapped data).
-- Threading model (BCL): conn = reader task + writer task (claim-wake B11); router = COW snapshot
-  `Volatile` root, writer lock only on SUB/UNSUB/conn-close (O(subs) rebuilds, ceiling ~10⁴, §13.1
-  risk). Reclamation = settle-delay sweeper + gate counters (mini-epochs).
-- Delivery = router encodes COMPLETE DELIVER frames (inline subject/reply refs — §5 echo rules)
-  on the PUBLISHER thread; writer tasks never touch router state.
-- Wire test discipline: PROTOCOL.md §12 frozen vectors + `tools/Bellows.GenGoldens` regenerate;
-  encoder-drift tests fail loudly if layout changes.
-- Useful commands:
-  - `dotnet test tests/Bellows.Tests -c Release` (117 tests, ~4 s serial by design)
-  - `dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke` → 52/52
-  - bench: see §4 reproduce line; `--sub-conns 0` = ingest-only; `--subject X` for parallel benches (NEVER share a subject across bench processes — conservation math breaks)
-  - kill leftovers: `pkill -x Bellows.Cli` (exact match ONLY)
-- Stray state: /tmp/opencode has probe projects (ringrepro — KEEP it, it's the ring-semantics repro
-  harness; mmprobe*/probe3 = language-rule probes) and bench logs. No daemons should survive the
-  session; verify `pgrep -x Bellows.Cli` is empty when idle.
+- `/tmp/opencode/probe4/` — THE reproduction harness (in-process server, remote mode, tickers;
+  `--epoll` flag). This is now the fastest feedback loop — keep using it.
+- `/tmp/opencode/ringrepro/` — ByteRing usage-pattern repro (green; regression reference for §18).
+- `docs/M4-HANDOVER.md` was this file's earlier revision (superseded by this one — delete on resume).
+- Bench: `bench --embedded --engine bcl|epoll --workers N [--pin] --msgs --size --sub-conns
+  --pub-conns [--subject X] [--sub-conns 0 = ingest-only]`.

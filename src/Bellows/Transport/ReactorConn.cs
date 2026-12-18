@@ -39,7 +39,8 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
     private int _ringDead;
     private long _gate;                     // in-flight remote enqueues (mini-epoch)
     private bool _wantsOut;
-    private bool _shutdownAfterFlush;
+    private volatile bool _policyDead;        // set by ANY thread; only the OWNER acts on it
+    private volatile int _pendingCloseReason = -1;
 
     public readonly int ConnId;
     public bool Welcomed { get; private set; }
@@ -379,13 +380,20 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
         Interlocked.Increment(ref _gate);
         try
         {
-            if (Volatile.Read(ref _ringDead) != 0 || IsClosed)
+            // policy-dead = closing: refuse new deliveries WITHOUT touching the rings, or every
+            // further publish re-pays the QueueClose spin against a conn nobody drains (M4 trickle)
+            if (Volatile.Read(ref _ringDead) != 0 || IsClosed || _policyDead)
                 return false;
             if (!_delivery.TryEnqueue((nuint)buf))
             {
                 _server.CountSlowConsumer();
-                QueueClose(CloseReason.SlowConsumer, "delivery buffer saturated");
-                _shutdownAfterFlush = true;
+                // intent only: the OWNER frames and sends the CLOSE inside its flush loop.
+                // (Calling QueueClose here ran QueueControl -> unconditional Notify from a
+                // foreign thread; under saturation these duplicate pushes filled the owner's
+                // notify stack while it sat in Die() gate-wait -> systemic freeze, DESIGN §20)
+                Interlocked.CompareExchange(ref _pendingCloseReason, (int)CloseReason.SlowConsumer, -1);
+                _policyDead = true;
+                WakeOwnerNotifyOnly();
                 return false;
             }
             Interlocked.Increment(ref _deliveryDepth);
@@ -396,8 +404,8 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
                 // frame IS enqueued (delivered best-effort before shutdown): the budget close is
                 // policy, not a refusal — returning true here would double-release the buffer
                 _server.CountSlowConsumer();
-                QueueClose(CloseReason.SlowConsumer, "delivery bytes budget spent");
-                _shutdownAfterFlush = true;
+                Interlocked.CompareExchange(ref _pendingCloseReason, (int)CloseReason.SlowConsumer, -1);
+                _policyDead = true;
             }
             WakeOwner();
             return true;
@@ -408,9 +416,20 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
         }
     }
 
+    private bool IsOwnerThread() => Thread.CurrentThread == _worker.OwnThread;
+
+    /// <summary>Wake without frame state mutations (policy paths).</summary>
+    private void WakeOwnerNotifyOnly()
+    {
+        if (IsOwnerThread())
+            FlushDeliveries();
+        else if (Interlocked.Exchange(ref _notified, 1) == 0)
+            _worker.Notify(_fd);
+    }
+
     private void WakeOwner()
     {
-        if (Thread.CurrentThread == _worker.OwnThread)
+        if (IsOwnerThread())
         {
             FlushDeliveries();
             return;
@@ -437,20 +456,27 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
                 if (_delivery.TryDequeue(out nuint extra))
                 {
                     _outq.Add((long)extra);
-                    Interlocked.Increment(ref _deliveryDepth);
+                    Interlocked.Decrement(ref _deliveryDepth); // it LEFT the ring (was counted at enqueue)
                     Volatile.Write(ref _notified, 1);
                     Refill();
                 }
                 else
                 {
+                    // owner-thread policy execution (set by any thread via _pendingCloseReason)
+                    int pending = Interlocked.Exchange(ref _pendingCloseReason, -1);
+                    if (pending >= 0)
+                    {
+                        QueueControlNow((CloseReason)pending); // frame goes into the now-empty ring
+                        continue;
+                    }
                     if (_wantsOut)
                     {
                         _worker.Modify(_fd, Native.EpollIn);
                         _wantsOut = false;
                     }
-                    if (_shutdownAfterFlush)
+                    if (_policyDead)
                     {
-                        Die(); // CLOSE (and any prior frames) are on the wire; tear down now
+                        Die(); // CLOSE and backlog are on the wire; tear down now
                         return;
                     }
                     return;
@@ -592,8 +618,8 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
     private void QueueControl<T>(ControlEncode<T> encode, T state)
     {
         // size generously then encode; control frames are tiny and rare (conn-rate).
-        // NEVER block the worker: on a saturated ring, drain inline (same thread) and retry;
-        // if still full the frame is dropped — teardown follows via _shutdownAfterFlush/Die,
+        // NEVER block the worker: on a saturated ring, drain inline (same thread) and retry BOUNDED;
+        // if still full the frame is dropped — teardown follows via _policyDead/Die,
         // which the peer observes as FIN. (A blocking Send here starved every conn on the
         // worker: uniform 16-conn freeze — DESIGN §20.)
         byte[] tmp = ArrayPool<byte>.Shared.Rent(2048);
@@ -607,15 +633,45 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
             encode(ref bw, state);
             MsgBuf.SetLength(buf, (int)bw.Position);
             MsgBuf.AddRef(buf);
-            if (!_delivery.TryEnqueue((nuint)buf))
+            // OWNER DEADLOCK (M4 postmortem): spinning here forever was a self-sustaining stall —
+            // EAGAIN'd backlog is only drained by EPOLLOUT, and EPOLLOUT needs this thread back in
+            // epoll_wait. Both branches are bounded now; a dropped frame still yields teardown
+            // (_policyDead → Die → FIN) and the ring self-heals on the next event.
+            int spins = 0;
+            bool enqueued = _delivery.TryEnqueue((nuint)buf);
+            while (!enqueued)
             {
-                FlushDeliveries();
-                if (!_delivery.TryEnqueue((nuint)buf))
-                    _server.Pool.Release(buf);
-                else Interlocked.Increment(ref _deliveryDepth);
+                if (IsOwnerThread())
+                {
+                    FlushDeliveries(); // NEVER from a foreign thread: _outq/_held are owner-owned.
+                    // Owner retries only need to outlast a foreign claim-vs-publish window (µs);
+                    // past that the EAGAIN'd backlog is only drained by EPOLLOUT, which requires
+                    // THIS thread back in epoll_wait — spinning longer is a self-sustaining stall.
+                    if (++spins > 2_000)
+                        break;
+                }
+                else
+                {
+                    if (++spins > 20_000)
+                        break;
+                    Thread.SpinWait(32);
+                }
+                enqueued = _delivery.TryEnqueue((nuint)buf);
             }
-            else Interlocked.Increment(ref _deliveryDepth);
-            Interlocked.Add(ref _pendingBytes, len);
+            if (enqueued)
+            {
+                Interlocked.Increment(ref _deliveryDepth);
+                Interlocked.Add(ref _pendingBytes, len);
+            }
+            else
+            {
+                _server.CountControlDrop();
+                _server.Pool.Release(buf);
+            }
+            if (IsOwnerThread())
+                FlushDeliveries(); // owner: residual backlog is covered by the EPOLLOUT arm
+            else
+                _worker.Notify(_fd); // unconditional wake: bypasses the _notified dedup
         }
         finally
         {
@@ -623,8 +679,28 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
         }
     }
 
+    private void QueueControlNow(CloseReason reason)
+    {
+        byte[] msg = "policy close"u8.ToArray();
+        int size = Bwp.FrameHeaderSize + CloseFixed.WireSize + 2 + msg.Length;
+        long buf = _server.Pool.Acquire(size);
+        var w = new BinWriter(MsgBuf.AsSpan(buf, size));
+        Frames.WriteClose(ref w, reason, msg);
+        MsgBuf.SetLength(buf, (int)w.Position);
+        MsgBuf.AddRef(buf);
+        if (_delivery.TryEnqueue((nuint)buf))
+        {
+            Interlocked.Increment(ref _deliveryDepth);
+            Interlocked.Add(ref _pendingBytes, (int)w.Position);
+        }
+        else
+            _server.Pool.Release(buf);
+    }
+
     internal void QueueClose(CloseReason reason, string message)
     {
+        Interlocked.CompareExchange(ref _pendingCloseReason, (int)reason, -1);
+        _policyDead = true;
         QueueControl(static (ref BinWriter w, (CloseReason r, string m) p) =>
         {
             byte[] msg = Encoding.UTF8.GetBytes(p.m);
@@ -655,6 +731,7 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
             _server.Pool.Release(_heldPtr);
         _delivery.Dispose();
         _worker.Server.Router.RemoveConn(this);
+        Interlocked.Decrement(ref _server.Stats.ActiveConnections);
     }
 
     internal string DebugState()

@@ -79,6 +79,10 @@ internal sealed class Conn : IDeliveryTarget
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
+    internal long WriterLaps;
+    internal string DebugState() =>
+        $"bcl-conn pending={Volatile.Read(ref _pendingBytes)} laps={Interlocked.CompareExchange(ref WriterLaps, 0, 0)} wakeNotNull={Volatile.Read(ref _wake) is not null} welcomed={_welcomed} closed={IsClosed}";
+
     public (Task Reader, Task Writer) Start() => (ReadLoopAsync(), WriteLoopAsync());
 
     // ---- reader ---------------------------------------------------------------------------------
@@ -466,6 +470,7 @@ internal sealed class Conn : IDeliveryTarget
         {
             while (true)
             {
+                Interlocked.Increment(ref WriterLaps);
                 int used = 0, taken = 0;
                 while (taken < 512 && DequeueDelivery(out long ptr))
                 {

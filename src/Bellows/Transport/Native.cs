@@ -19,8 +19,6 @@ internal static unsafe partial class Native
 
     public const int SolSocket = 1;
     public const int TcpNoDelay = 1;
-    public const int Algn = 1;               // MSG_DONTWAIT
-    public const int MsgWaitAll = 0;
 
     public const int AF_INET = 2;
     public const int SOCK_STREAM = 1;
@@ -101,6 +99,9 @@ internal static unsafe partial class Native
 
     [LibraryImport("libc", SetLastError = true)]
     public static partial int eventfd(uint initval, int flags);
+
+    [LibraryImport("libc", EntryPoint = "getsockname", SetLastError = true)]
+    public static partial int GetSockName(int fd, SockAddrIn* addr, int* len);
 
     [LibraryImport("libc", EntryPoint = "pthread_self")]
     public static partial nint PthreadSelf();

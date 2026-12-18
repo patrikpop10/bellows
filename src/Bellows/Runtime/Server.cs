@@ -56,7 +56,15 @@ public sealed class Server : IAsyncDisposable
     public int LiveSubscriptions => Router?.ActiveSubscriptions ?? 0;
 
     /// <summary>Reactor introspection for the bake-off; empty for BCL engine.</summary>
-    public string ReactorDump() => _reactor?.DumpStates() ?? "";
+    public string ReactorDump()
+    {
+        if (_reactor is not null)
+            return _reactor.DumpStates();
+        Conn[] conns;
+        lock (_connsLock)
+            conns = [.. _conns];
+        return string.Join('\n', conns.Select(c => "  " + c.DebugState()));
+    }
 
     /// <summary>Ops/test probe: true when a publish on this subject would currently deliver.
     /// Lets clients/tests confirm subscription registration without a wire-level SUB ack.</summary>
@@ -201,4 +209,5 @@ public sealed class Server : IAsyncDisposable
     // counter helpers (keeps Interlocked call-sites tidy in Conn)
     internal void CountProtocolError() => Interlocked.Add(ref Stats.ProtocolErrorCloses, 1);
     internal void CountSlowConsumer() => Interlocked.Add(ref Stats.SlowConsumerCloses, 1);
+    internal void CountControlDrop() => Interlocked.Add(ref Stats.ControlFrameDrops, 1);
 }

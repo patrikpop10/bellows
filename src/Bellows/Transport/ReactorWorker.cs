@@ -35,6 +35,7 @@ internal sealed unsafe class ReactorWorker : IDisposable
     private int _epfd = -1, _eventfd = -1, _listener = -1;
     public int Epfd => _epfd;
     private volatile bool _stop;
+    public long Tick; // incremented each loop iteration (heartbeat)
 
     public Thread? OwnThread => _thread;
     internal Server Server => _server.Server;
@@ -108,12 +109,18 @@ internal sealed unsafe class ReactorWorker : IDisposable
     /// <summary>Any thread: a delivery landed for a conn owned by THIS worker.</summary>
     public void Notify(int fd)
     {
-        var spin = default(SpinWait);
-        while (!_notify.TryPush(fd))
-            spin.SpinOnce(); // bounded: the owner loop pops continuously while alive
+#if BELL_TRACE_NOTIFY
+        Console.Error.WriteLine($"[notify] ->worker {_index} fd={fd} tid={Environment.CurrentManagedThreadId} alive={_thread?.IsAlive}");
+#endif
+        // NEVER spin: if the stack is full (owner busy in teardown), flag a full scan instead —
+        // spinning here deadlocked every producer worker against a dying owner (DESIGN §20).
+        if (!_notify.TryPush(fd))
+            Volatile.Write(ref _overflowScan, 1);
         ulong one = 1;
         _ = Native.Write(_eventfd, (byte*)&one, 8);
     }
+
+    private int _overflowScan;
 
     private void Run()
     {
@@ -135,6 +142,7 @@ internal sealed unsafe class ReactorWorker : IDisposable
         }
         while (!_stop)
         {
+            Interlocked.Increment(ref Tick);
             int timeout = HasPendingAuth() ? 100 : 1000;
             int n = Native.EpollWait(_epfd, _events, MaxEvents, timeout);
             if (n < 0)
@@ -198,7 +206,9 @@ internal sealed unsafe class ReactorWorker : IDisposable
             if (_stop && _conns.Count == 0)
                 break;
         }
+#if BELL_TRACE_WORKER
         Console.Error.WriteLine($"[worker {_index}] Run loop exited stop={_stop} conns={_conns.Count}");
+#endif
         // teardown: force-close stragglers
         foreach (var conn in _conns.Values)
             conn.Close();
@@ -223,6 +233,7 @@ internal sealed unsafe class ReactorWorker : IDisposable
             var conn = new ReactorConn(_server.Server, this, fd, _server.NextConnId());
             _conns[fd] = conn;
             Interlocked.Increment(ref _server.Server.Stats.ConnectionsAccepted);
+            Interlocked.Increment(ref _server.Server.Stats.ActiveConnections);
             conn.SendHelloControl();
             conn.FlushDeliveries();
         }
@@ -230,13 +241,29 @@ internal sealed unsafe class ReactorWorker : IDisposable
 
     private void DrainNotify()
     {
+        int popped = 0;
         while (_notify.TryPop(out int fd))
         {
+            popped++;
+            if (popped > NotifyCapacity) break; // paranoia: bounded pop
 #if BELL_TRACE_NOTIFY
             Console.Error.WriteLine($"[drain] worker={_index} fd={fd} hit={_conns.ContainsKey(fd)}");
 #endif
             if (_conns.TryGetValue(fd, out ReactorConn? conn))
                 conn.FlushDeliveries();
+#if BELL_TRACE_NOTIFY
+            else Console.Error.WriteLine($"[drain-miss] worker={_index} fd={fd}");
+#endif
+        }
+#if BELL_TRACE_NOTIFY
+        if (popped > 0) Console.Error.WriteLine($"[drain] worker={_index} popped={popped} conns={_conns.Count}");
+#endif
+        if (Interlocked.Exchange(ref _overflowScan, 0) != 0)
+        {
+            // notify stack overflowed: flush every conn with pending deliveries directly
+            foreach (int key in _conns.Keys.ToArray())
+                if (_conns.TryGetValue(key, out ReactorConn? c))
+                    c.FlushDeliveries();
         }
     }
 
