@@ -1,8 +1,15 @@
 using System.Diagnostics;
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Bellows.Client;
 using Bellows.Runtime;
 
@@ -51,6 +58,10 @@ switch (cmd)
         try { return await RunClientCmd(cmd, opts); }
         catch (Exception e) when (e is SocketException or OperationCanceledException or ConnectionClosedException)
         { Console.Error.WriteLine($"bell {cmd}: cannot reach broker — {e.Message}"); return 2; }
+    case "update":
+        try { return await UpdateAsync(opts); }
+        catch (Exception e) when (e is HttpRequestException or SocketException or OperationCanceledException)
+        { Console.Error.WriteLine($"bell update: cannot reach GitHub — {e.Message}"); return 2; }
     default:
         PrintUsage();
         return 2;
@@ -81,6 +92,8 @@ void PrintUsage()
           bell bench  [--msgs N] [--size N] [--embedded] [--url host:port]
                       [--engine bcl|epoll] [--workers N] [--pin]
                       [--pub-conns N] [--sub-conns N (0=ingest)] [--window N] [--subject S]
+          bell update [--check] [--to TAG]   self-update from GitHub Releases; BELL_REPO/GH_TOKEN
+                      for private forks
         """);
 }
 
@@ -167,7 +180,7 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
     {
         string holder = "unknown (or another user's lock)";
         try { holder = File.ReadAllText(infoPath).Trim(); } catch { /* first-run or permissions */ }
-        Console.Error.WriteLine($"bell serve: REFUSED — another bell serve holds the machine lock {lockPath}\n  holder (last claimed): {holder}\n  one server per machine (docs/OPS.md §1)");
+        Console.Error.WriteLine($"bell serve: REFUSED — another bell serve holds the machine lock {lockPath}\n  holder (last claimed): {holder}\n  one server per machine (docs/OPS.md §1)\n  deliberate second broker: run it in a container, or isolate its temp dir — TMPDIR=/tmp/bell2 bell serve ...");
         return 3;
     }
 
@@ -180,6 +193,13 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
 
         var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.TrySetResult(); };
+        // SIGINT needs an EXPLICIT registration, not just CancelKeyPress: the cancel-key event
+        // only fires while the runtime owns console key handling — with redirected stdio, under
+        // service managers, or detached shells, Ctrl-C/kill -INT was silently dropped and the
+        // serve never shut down (user-reported, M8). PosixSignalRegistration covers every launch
+        // mode; both paths hit the same idempotent TCS, and ctx.Cancel keeps the exit graceful.
+        using var sigint = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+            System.Runtime.InteropServices.PosixSignal.SIGINT, ctx => { ctx.Cancel = true; stop.TrySetResult(); });
         // MUST hold the registration: a finalized PosixSignalRegistration unregisters the handler
         // and SIGTERM falls back to default-terminate (live check: rc=143 in 2 ms)
         using var sigterm = System.Runtime.InteropServices.PosixSignalRegistration.Create(
@@ -521,3 +541,137 @@ static ClientOptions ClientOpts(Dictionary<string, string?> o) => new()
 {
     Token = o.GetValueOrDefault("token"),
 };
+
+// ---- update: self-replacement from GitHub Releases (AOT-clean: STJ source-gen, no reflection)
+
+async Task<int> UpdateAsync(Dictionary<string, string?> o)
+{
+    bool check = o.ContainsKey("check");
+    string? to = o.GetValueOrDefault("to");
+    string repo = Environment.GetEnvironmentVariable("BELL_REPO") is { Length: > 0 } r ? r : "patrikpop10/bellows";
+    string rid = System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier;
+    string self = Environment.ProcessPath ?? "bell";
+    string current = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "dev";
+    string currentVersion = current.Split('+')[0];
+
+    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+    http.DefaultRequestHeaders.UserAgent.ParseAdd("bell-cli-update");
+    string? tkn = Environment.GetEnvironmentVariable("GH_TOKEN");
+    if (string.IsNullOrEmpty(tkn)) tkn = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
+    if (!string.IsNullOrEmpty(tkn)) http.DefaultRequestHeaders.Authorization = new("Bearer", tkn);
+
+    string tag = to is null ? "latest" : (to.StartsWith("v") ? to : "v" + to);
+    string apiUrl = to is null
+        ? $"https://api.github.com/repos/{repo}/releases/latest"
+        : $"https://api.github.com/repos/{repo}/releases/tags/{tag}";
+    using var resp = await http.GetAsync(apiUrl);
+    if (!resp.IsSuccessStatusCode)
+    { Console.Error.WriteLine($"bell update: release lookup failed — HTTP {(int)resp.StatusCode} ({apiUrl})"); return 2; }
+    GhRelease? info = await resp.Content.ReadFromJsonAsync(GhJson.Default.GhRelease);
+    if (info?.TagName is null || info.Assets is null)
+    { Console.Error.WriteLine("bell update: unparseable releases response"); return 2; }
+
+    string latest = info.TagName;                    // e.g. v0.1.1
+    string version = latest.TrimStart('v');
+    bool isCurrent = currentVersion == version;
+    if (isCurrent && (to is null || check))
+    {
+        Console.WriteLine($"bell update: installed {currentVersion}, release {version} — up to date");
+        return 0;
+    }
+    if (check)
+    {
+        Console.WriteLine($"bell update: installed {currentVersion}, release {version} — update available");
+        return 1; // scriptable probe: nonzero = stale
+    }
+
+    string ext = rid.StartsWith("win") ? "zip" : "tar.gz";
+    string assetName = $"bell-{version}-{rid}.{ext}";
+    GhAsset? asset = Array.Find(info.Assets, a => a.Name == assetName);
+    if (asset?.Url is null)
+    { Console.Error.WriteLine($"bell update: release {latest} has no asset for this platform ({assetName})"); return 2; }
+
+    Console.WriteLine($"bell update: {currentVersion} -> {version} ({assetName})");
+    byte[] pack = await http.GetByteArrayAsync(asset.Url);
+    byte[] sumsRaw = await http.GetByteArrayAsync($"https://github.com/{repo}/releases/download/{latest}/checksums.txt");
+    if (!VerifySha256(pack, assetName, System.Text.Encoding.UTF8.GetString(sumsRaw)))
+    { Console.Error.WriteLine("bell update: CHECKSUM MISMATCH — refusing to install"); return 4; }
+
+    string tmpDir = Path.Combine(Path.GetTempPath(), $"bell-update-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tmpDir);
+    try
+    {
+        string binName = rid.StartsWith("win") ? "bell.exe" : "bell";
+        string packed = Path.Combine(tmpDir, $"pack.{ext}");
+        File.WriteAllBytes(packed, pack);
+        if (ext == "zip")
+            ZipFile.ExtractToDirectory(packed, tmpDir);
+        else
+        {
+            using var gz = new GZipStream(File.OpenRead(packed), CompressionMode.Decompress);
+            TarFile.ExtractToDirectory(gz, tmpDir, true); // Stream overload, positional: name varies across versions
+        }
+        string newBin = Path.Combine(tmpDir, binName);
+        if (!File.Exists(newBin))
+        { Console.Error.WriteLine($"bell update: archive did not contain {binName}"); return 2; }
+
+        string dir = Path.GetDirectoryName(self) ?? ".";
+        if (rid.StartsWith("win"))
+        {
+            // a running exe cannot replace itself on Windows: land next to it, swap on next boot-step
+            string staged = self + ".new";
+            File.Copy(newBin, staged, overwrite: true);
+            Console.WriteLine($"bell update: staged {staged} — close bell, then: move /y \"{staged}\" \"{self}\"");
+            return 0;
+        }
+        string stagedUnix = Path.Combine(dir, binName + ".new");
+        File.Copy(newBin, stagedUnix, overwrite: true);
+        if (!OperatingSystem.IsWindows()) // analyzer-legible guard for the platform API (CA1416)
+            File.SetUnixFileMode(stagedUnix, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        File.Move(stagedUnix, self, overwrite: true); // same-fs rename: atomic; the running image keeps its inode
+        Console.WriteLine($"bell update: installed {version} at {self} — verify with: bell --version");
+        return 0;
+    }
+    catch (UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"bell update: no write permission for {self} — re-run with sudo, or install per-user via scripts/install.sh (~/.local/bin)");
+        return 3;
+    }
+    finally
+    {
+        try { Directory.Delete(tmpDir, recursive: true); } catch { /* temp hygiene */ }
+    }
+}
+
+static bool VerifySha256(byte[] data, string assetName, string checksumsTxt)
+{
+    // sha256sum format: "<hex>  [<space|*><name-or-path>]" — tolerate absolute paths (win leg).
+    foreach (string line in checksumsTxt.Split('\n'))
+    {
+        string[] f = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (f.Length < 2) continue;
+        string name = f[1].TrimStart('*').Replace('\\', '/');
+        name = name[(name.LastIndexOf('/') + 1)..];
+        if (name != assetName) continue;
+        byte[] want;
+        try { want = Convert.FromHexString(f[0]); } catch { return false; }
+        return CryptographicOperations.FixedTimeEquals(want, SHA256.HashData(data));
+    }
+    return false;
+}
+
+internal sealed partial record GhRelease
+{
+    [JsonPropertyName("tag_name")] public string? TagName { get; set; }
+    [JsonPropertyName("assets")] public GhAsset[]? Assets { get; set; }
+}
+
+internal sealed partial record GhAsset
+{
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("browser_download_url")] public string? Url { get; set; }
+}
+
+[JsonSerializable(typeof(GhRelease))]
+internal partial class GhJson : JsonSerializerContext { }

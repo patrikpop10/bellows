@@ -85,6 +85,7 @@ bell bench  [--msgs N] [--size N] [--embedded] [--url host:port]
             [--engine bcl|epoll] [--workers N] [--pin]
             [--pub-conns N] [--sub-conns N] [--sub-conns 0 = ingest-only]
             [--subject S] [--window N]
+bell update [--check] [--to TAG]
 ```
 
 Notes:
@@ -92,6 +93,10 @@ Notes:
 - SIGINT/SIGTERM → graceful drain: backlog delivered, `CLOSE(Shutdown)`, exit 0.
 - `bell sub` fails fast: when the connection dies (drain, crash, network loss) it prints
   `connection lost: <reason>` and exits nonzero — watchers/CI steps never hang on a dead broker.
+- `bell update [--check] [--to TAG]`: self-replaces this binary from GitHub Releases, verifying
+  the archive against `checksums.txt` before swap (atomic same-dir rename on Unix; Windows stages
+  `bell.exe.new` beside the running exe). `--check` is a scriptable probe — exit 0 = current,
+  1 = update available. `BELL_REPO`/`GH_TOKEN` point it at a private mirror.
 - `--embedded` co-hosts the server (self-test mode; expect lower absolute numbers than
   out-of-process — clients share cores with workers).
 - Bench conservation: every subscriber must receive every message exactly once (`--sub-conns 1`

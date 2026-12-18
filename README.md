@@ -34,6 +34,9 @@ curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/in
 pwsh scripts/install.ps1      # Windows x64: -> %LOCALAPPDATA%\Programs\bell + user PATH
 ```
 
+After that first install, keep it current with the CLI itself: `bell update --check` (exit code
+tells scripts) or `bell update` to self-replace — checksum-verified against `checksums.txt`.
+
 The scripts use `gh` when present, otherwise plain `curl`/`Invoke-WebRequest` — the repo is
 public, no token needed; `--version TAG` / `-Version` pins a release. What a fresh
 machine needs to **run** the binary is nothing beyond the OS: the NativeAOT build links
