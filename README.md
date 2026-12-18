@@ -73,7 +73,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `src/Bellows/Runtime` | `Server`, `Conn` (rings + writer claim-wake), `MsgBufPool` (native refcounted buffers), `OpsServer` (`/varz`/`/healthz`), `FixedHistogram` (B15) | ✅ M2–M5 |
 | `src/Bellows/Protocol/FrameParser` | NATS text parser — reference/bridge seed (DESIGN §15) | archived M0 |
 | `tools/Bellows.GenGoldens` | regenerates §12 wire vectors | ✅ M1 |
-| `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench` — the product binary (fan-out, engines, ops port, SIGTERM drain, **NativeAOT publish**) | ✅ M2–M6 |
+| `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench/update/stop` — the product binary (fan-out, engines, ops port, SIGTERM drain, self-update, machine lock, **NativeAOT publish**) | ✅ M2–M6, extended M8 |
 | `tools/Bellows.Stress` | hardening harness: `churn` (10 k-conn), `fuzz` (both decoders, seeded), `wire` (socket abuse) | ✅ M6 |
 | `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** | ✅ 56/56 |
 | `bench/` | BDN harness + WireBench | ✅ M1 |

@@ -18,8 +18,15 @@ the bound port is printed at startup and served at `/varz`.)
 
 ### Single server per machine (M8)
 
-`bell serve` takes a machine-wide advisory lock (temp-dir `bellows.serve.lock` — `/tmp` by
-default, honors `TMPDIR`; ProgramData on Windows) for the lifetime of the handle — the OS releases it on any exit, `kill -9` included,
+`bell serve` takes a machine-wide advisory lock (`bellows.serve.lock` in the temp dir — `/tmp` by
+default, honors `TMPDIR`; ProgramData on Windows) for the lifetime of the handle — the OS
+
+**Stopping it:** from the terminal that launched it, Ctrl-C (SIGINT) drains — but only when a real
+terminal is attached. A detached/backgrounded server (`setsid`, `nohup`, systemd-less daemon, the
+soak harness) has **no console, and .NET does not deliver `kill -INT` to a managed handler without
+one** — so Ctrl-C/`kill -INT` there is a no-op by runtime design. Use **`bell stop`**: it reads the
+holder pid from the lock file and sends SIGTERM, which the serve handles with its normal graceful
+drain. (SIGTERM also always works if you know the pid: `kill -TERM <pid>`.) releases it on any exit, `kill -9` included,
 so there is no stale-lock recovery. A second serve REFUSES to start (exit 3) and prints the
 holder's pid/id/port. Containers and per-user dev boxes get the guarantee for free; to run two
 brokers on one host deliberately, use a container per broker (the lock is per-filesystem).

@@ -62,6 +62,8 @@ switch (cmd)
         try { return await UpdateAsync(opts); }
         catch (Exception e) when (e is HttpRequestException or SocketException or OperationCanceledException)
         { Console.Error.WriteLine($"bell update: cannot reach GitHub — {e.Message}"); return 2; }
+    case "stop":
+        return StopServe(opts);
     default:
         PrintUsage();
         return 2;
@@ -94,6 +96,8 @@ void PrintUsage()
                       [--pub-conns N] [--sub-conns N (0=ingest)] [--window N] [--subject S]
           bell update [--check] [--to TAG]   self-update from GitHub Releases; BELL_REPO/GH_TOKEN
                       for private forks
+          bell stop     graceful SIGTERM to the lock-holding serve (for detached/headless servers
+                      you cannot Ctrl-C)
         """);
 }
 
@@ -159,9 +163,7 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
     // drops it on ANY exit including kill -9, so there is no stale-lock protocol to get wrong.
     // Unix: the temp dir (TMPDIR-aware: machine-wide /tmp by default, isolated under containers
     // and private-tmp sandboxes); Windows: ProgramData is the per-machine equivalent.
-    string lockDir = OperatingSystem.IsWindows()
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "bellows")
-        : Path.GetTempPath();
+    string lockDir = ServeLockDir();
     string lockPath = Path.Combine(lockDir, "bellows.serve.lock");
     string infoPath = lockPath + ".info"; // companion, shared-readable: holder diagnostics without
                                           // fighting the exclusive handle (flock blocks re-opens)
@@ -542,6 +544,61 @@ static ClientOptions ClientOpts(Dictionary<string, string?> o) => new()
     Token = o.GetValueOrDefault("token"),
 };
 
+// ---- machine lock location (shared by serve and stop) + graceful stop
+
+static string ServeLockDir() => OperatingSystem.IsWindows()
+    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "bellows")
+    : Path.GetTempPath();
+
+static int StopServe(Dictionary<string, string?> o)
+{
+    // The operator's answer to "kill the running server" when it has no terminal you can Ctrl-C
+    // (detached soak, systemd-less daemon, another shell): SIGTERM the lock holder so it drains.
+    string lockPath = Path.Combine(ServeLockDir(), "bellows.serve.lock");
+    int pid = -1;
+    string holder = "";
+    try { holder = File.ReadAllText(lockPath + ".info").Trim(); }
+    catch { /* info companion absent — fall through to the lock file itself */ }
+    if (holder.Length == 0)
+    {
+        try { holder = File.ReadAllText(lockPath).Trim(); } catch { }
+    }
+    string first = holder.Length > 0 ? holder.Split(' ')[0] : "";
+    int.TryParse(first, out pid);
+
+    if (pid <= 0)
+    {
+        // No readable holder. The lock file may be stale (holder crashed) — but the OS already
+        // dropped any real flock on process exit, so a fresh serve would simply win. Report clean.
+        Console.WriteLine(File.Exists(lockPath)
+            ? "bell stop: no server pid recorded in the lock — nothing to stop (a new serve can bind freely)"
+            : "bell stop: no server is running");
+        return 0;
+    }
+    if (OperatingSystem.IsWindows())
+    {
+        Console.Error.WriteLine($"bell stop: Windows graceful stop not wired — send Ctrl-Break to pid {pid}, or use the terminal that owns it");
+        return 2;
+    }
+    // SIGTERM (15): bell serve has a PosixSignalRegistration handler → graceful drain, exit 0.
+    if (Posix.Kill(pid, 15) != 0)
+    {
+        int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        if (err == 3) // ESRCH
+        { Console.WriteLine($"bell stop: pid {pid} already gone (stale lock)"); return 0; }
+        Console.Error.WriteLine($"bell stop: kill({pid},SIGTERM) failed errno={err} ({(err == 1 ? "EPERM — different user?" : "see errno")})");
+        return 1;
+    }
+    // Confirm the drain, briefly, so scripts get a real "stopped" signal.
+    for (int i = 0; i < 100; i++)
+    {
+        if (Posix.Kill(pid, 0) != 0) { Console.WriteLine($"bell stop: server pid {pid} drained and exited"); return 0; }
+        Thread.Sleep(100);
+    }
+    Console.Error.WriteLine($"bell stop: SIGTERM sent to pid {pid} but it is still up after 10s (stuck drain? client backlog?)");
+    return 1;
+}
+
 // ---- update: self-replacement from GitHub Releases (AOT-clean: STJ source-gen, no reflection)
 
 async Task<int> UpdateAsync(Dictionary<string, string?> o)
@@ -675,3 +732,11 @@ internal sealed partial record GhAsset
 
 [JsonSerializable(typeof(GhRelease))]
 internal partial class GhJson : JsonSerializerContext { }
+
+// POSIX signal delivery to the lock holder. LibraryImport (source-gen) because the repo runs with
+// DisableRuntimeMarshalling — classic DllImport+SetLastError is illegal there (CA1420); no reflection.
+static partial class Posix
+{
+    [System.Runtime.InteropServices.LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
+    internal static partial int Kill(int pid, int sig);
+}
