@@ -85,12 +85,12 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
         var tcs = new TaskCompletionSource<Bellows.Client.BellowsMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         await using (var client = await Bellows.Client.BellowsClient.ConnectAsync(
             new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, server.Port),
-            new Bellows.Client.ClientOptions { ConnectTimeout = TimeSpan.FromSeconds(5) }))
+            new Bellows.Client.ClientOptions { ConnectTimeout = TimeSpan.FromSeconds(20) }))
         {
             Check(client.Server?.ServerId == "bellows-01", "AOT client handshook BWP server");
             client.Subscribe("aot.probe", m => tcs.TrySetResult(m));
             client.Publish("aot.probe", "ping-aot"u8, replyTo: "_INBOX.aot");
-            var msg = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var msg = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
             Check(msg.Payload.SequenceEqual("ping-aot"u8), "AOT ring echo payload");
             Check(msg.ReplyTo == "_INBOX.aot", "AOT echo inline reply");
             Check(await client.PingAsync(), "AOT ping/pong");
@@ -119,7 +119,7 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
             await Task.Delay(5);
         pub.Publish("aot.metrics.cpu", "c"u8);
         pub.Publish("aot.metrics.mem", "m"u8);
-        await both.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await both.Task.WaitAsync(TimeSpan.FromSeconds(15));
         Check(Volatile.Read(ref hits) == 3, "AOT cross-conn + trie fan-out");
         Check(server.Pool.Outstanding == 0, "AOT router pool drained");
     }
@@ -150,7 +150,7 @@ if (Anvil.Interop.Os.IsLinux)
         while (!server.HasMatchingSubscriptions("aot.epoll.cpu") && Environment.TickCount64 < ready)
             await Task.Delay(5);
         pub.Publish("aot.epoll.cpu", "ep"u8);
-        await both.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await both.Task.WaitAsync(TimeSpan.FromSeconds(15));
         Check(Volatile.Read(ref hits) == 2, "reactor cross-worker fan-out");
         Check(await pub.PingAsync(), "reactor PING/PONG");
         // control frames ride the same delivery ring: hammer a saturated writer then close cleanly

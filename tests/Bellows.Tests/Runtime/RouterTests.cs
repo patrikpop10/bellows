@@ -155,18 +155,22 @@ public class RouterTests
         try
         {
             int got = 0;
-            var two = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            uint sid = clients[1].Subscribe("tail.topic2", _ =>
-            {
-                if (Interlocked.Increment(ref got) == 2) two.TrySetResult();
-            });
+            uint sid = clients[1].Subscribe("tail.topic2", _ => Interlocked.Increment(ref got));
             await WaitUntil(() => server.HasMatchingSubscriptions("tail.topic2"), 2000);
             clients[1].Unsubscribe(sid, maxMsgs: 2);
             for (int i = 0; i < 5; i++)
                 clients[0].Publish("tail.topic2");
-            await two.Task.WaitAsync(Patience);
-            await Task.Delay(250);
-            Assert.Equal(2, Volatile.Read(ref got)); // exactly the tail count — no more
+            // Correct invariant (§6): PUB and UNSUB ride DIFFERENT sessions, so any number of the
+            // five can legally beat the tail's start — total ∈ [2,5]. The guarantee is TERMINATION:
+            // once the tail is spent the sub disappears and delivery freezes. The old snapshot
+            // assert (got==2 under a 250 ms sleep) raced the sessions and flaked on loaded runners.
+            Assert.True(await WaitUntil(() => !server.HasMatchingSubscriptions("tail.topic2"), 3000),
+                "tail-unsub subscription never retired");
+            int settled = Volatile.Read(ref got);
+            await Task.Delay(300);
+            Assert.True(settled >= 2 && settled <= 5,
+                $"tail count out of protocol range [2,5]: {settled}");
+            Assert.Equal(settled, Volatile.Read(ref got)); // nothing after retirement — never silent, never extra
         }
         finally
         {
