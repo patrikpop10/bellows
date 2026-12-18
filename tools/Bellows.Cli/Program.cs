@@ -102,6 +102,14 @@ IPEndPoint Endpoint(Dictionary<string, string?> o)
 
 async Task<int> ServeAsync(Dictionary<string, string?> o)
 {
+    // M6/arm64-CI finding: async-socket servers take handshakes down the threadpool (accept →
+    // reader/writer continuations); the pool's default inject-rate heuristic starves them on
+    // loaded machines — TCP connects SUCCEED from the backlog while WELCOME never arrives.
+    // A server process opts into a real floor at startup (standard .NET socket-server guidance).
+    System.Threading.ThreadPool.GetMinThreads(out int minW, out int minC);
+    if (minW < 64 || minC < 64)
+        System.Threading.ThreadPool.SetMinThreads(Math.Max(64, minW), Math.Max(64, minC));
+
     // config discipline (DESIGN §1/B14): flags win, env fills gaps — no files, no reflection,
     // nothing dynamic; a container needs exactly these six knobs.
     string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;

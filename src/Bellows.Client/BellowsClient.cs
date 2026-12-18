@@ -69,7 +69,12 @@ public sealed class BellowsClient : IAsyncDisposable
             connectCts.CancelAfter(options.ConnectTimeout);
             await sock.ConnectAsync(endpoint, connectCts.Token).ConfigureAwait(false);
             client._pump = Task.Run(client.PumpAsync);
-            await client._welcomeTcs.Task.WaitAsync(connectCts.Token).ConfigureAwait(false);
+            // handshake budget = connect + server scheduling: a healthy TCP connect comes from
+            // the accept BACKLOG while the server hasn't even run the conn yet (M6 arm64 CI:
+            // WELCOME arrives minutes late under pool starvation, connect() is instant)
+            using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(client._lifetime.Token);
+            handshakeCts.CancelAfter(options.ConnectTimeout + options.ReadTimeout);
+            await client._welcomeTcs.Task.WaitAsync(handshakeCts.Token).ConfigureAwait(false);
             return client;
         }
         catch

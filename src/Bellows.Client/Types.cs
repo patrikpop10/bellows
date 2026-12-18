@@ -20,8 +20,11 @@ public sealed record ClientOptions
     public string? Token { get; init; }
     public string? User { get; init; }
     public string? Password { get; init; }
-    public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(5);
+    public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>Per-receive grace on the pump (M6 arm64 CI: threadpool inject-rate can delay
+    /// even the HELLO re-read by seconds on loaded machines; a handshake must not die there).</summary>
+    public TimeSpan ReadTimeout { get; init; } = TimeSpan.FromSeconds(15);
     /// <summary>M5: after an unexpected transport loss, reconnect with exponential backoff and
     /// replay every live subscription (sid-stable). Publishes attempted while the link is down
     /// throw — at-most-once stays explicit, never silently dropped-then-queued.</summary>

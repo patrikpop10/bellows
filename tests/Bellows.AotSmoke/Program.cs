@@ -3,6 +3,7 @@ using Bellows.Protocol;
 
 // Representative hot paths, executed under NativeAOT (DESIGN.md §9/AOT): every check must hold
 // with the SIMD dispatch ladder the AOT binary actually compiled in — no JIT assumptions.
+System.Threading.ThreadPool.SetMinThreads(64, 64); // live-socket sections on loaded CI runners (M6)
 int checks = 0, failures = 0;
 
 void Check(bool ok, string name)

@@ -131,12 +131,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          # into ./dist — the checkout owns ./LICENSE and Expand-Archive refuses collisions
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
-          Expand-Archive "bell-$v-${{ matrix.rid }}.zip" -DestinationPath .
+          Expand-Archive "bell-$v-${{ matrix.rid }}.zip" -DestinationPath ./dist
       - name: --version must match the tag
         shell: bash
         run: |
-          BELL=$( [ "$RUNNER_OS" = "Windows" ] && echo ./bell.exe || echo ./bell )
+          BELL=$( [ "$RUNNER_OS" = "Windows" ] && echo ./dist/bell.exe || echo ./bell )
           "$BELL" --version | tee version.txt
           grep -F "${GITHUB_REF_NAME#v}" version.txt
       - name: Serve -> ping -> bench -> SIGTERM drain
@@ -145,7 +146,7 @@ jobs:
         run: |
           # CI runners oversubscribe during warm-up; the 1 s production auth deadline is
           # legitimately harsh there — this leg verifies the BINARY, not the deadline (§22)
-          ./bell serve --port 14250 --ops-port 14251 --engine epoll --workers 2 --auth-ms 10000 & SPID=$!
+          ./bell serve --port 14250 --ops-port 14251 --engine epoll --workers 2 --auth-ms 30000 & SPID=$!
           sleep 1
           ./bell ping --url 127.0.0.1:14250
           ./bell bench --url 127.0.0.1:14250 --subject rv --msgs 50000 --size 256 --sub-conns 4 --pub-conns 4 | grep "conservation    : exact"
@@ -158,7 +159,7 @@ jobs:
         run: |
           # windows has no SIGTERM equivalent for a graceful drain assertion (SIGINT path is
           # covered by the unit gate); this leg proves the binary SERVES + speaks BWP at all
-          $p = Start-Process -FilePath ./bell.exe -ArgumentList 'serve','--port','14250','--ops-port','-1' -PassThru
+          $p = Start-Process -FilePath ./dist/bell.exe -ArgumentList 'serve','--port','14250','--ops-port','-1','--auth-ms','20000' -PassThru
           Start-Sleep 2
-          ./bell.exe ping --url 127.0.0.1:14250
+          ./dist/bell.exe ping --url 127.0.0.1:14250
           Stop-Process -Id $p.Id -Force
