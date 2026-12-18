@@ -86,7 +86,7 @@ void PrintUsage()
           bell --version | version
           bell serve  [--port 4222] [--token T] [--max-payload N] [--id NAME]
                       [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N]
-                      [--auth-ms N]
+                      [--auth-ms N] [--f]        (--f: replace the running serve, see stop)
           bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]
           bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port] [--token T]
           bell req    SUBJECT [MESSAGE] [--url host:port] [--token T]
@@ -168,22 +168,53 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
     string infoPath = lockPath + ".info"; // companion, shared-readable: holder diagnostics without
                                           // fighting the exclusive handle (flock blocks re-opens)
     FileStream? machineLock = null;
-    try
+
+    bool TryAcquire()
     {
-        Directory.CreateDirectory(lockDir);
-        machineLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        byte[] who = Encoding.UTF8.GetBytes($"{Environment.ProcessId} {cfg.ServerId} :{cfg.Port} {DateTime.UtcNow:O}\n");
-        machineLock.SetLength(0);
-        machineLock.Write(who);
-        machineLock.Flush(flushToDisk: false);
-        File.WriteAllBytes(infoPath, who);
+        if (machineLock is not null)
+            return true;
+        try
+        {
+            Directory.CreateDirectory(lockDir);
+            machineLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            byte[] who = Encoding.UTF8.GetBytes($"{Environment.ProcessId} {cfg.ServerId} :{cfg.Port} {DateTime.UtcNow:O}\n");
+            machineLock.SetLength(0);
+            machineLock.Write(who);
+            machineLock.Flush(flushToDisk: false);
+            File.WriteAllBytes(infoPath, who);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
-    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+
+    bool force = o.ContainsKey("f") || o.ContainsKey("force");
+    if (!TryAcquire())
     {
-        string holder = "unknown (or another user's lock)";
-        try { holder = File.ReadAllText(infoPath).Trim(); } catch { /* first-run or permissions */ }
-        Console.Error.WriteLine($"bell serve: REFUSED — another bell serve holds the machine lock {lockPath}\n  holder (last claimed): {holder}\n  one server per machine (docs/OPS.md §1)\n  deliberate second broker: run it in a container, or isolate its temp dir — TMPDIR=/tmp/bell2 bell serve ...");
-        return 3;
+        if (force)
+        {
+            // --f: take over the machine — gracefully stop the current holder, then start.
+            // Never SIGKILL: if the holder won't drain within its budget, refusing beats fighting.
+            if (TryHolderPid(out int holderPid, out string holderDesc))
+            {
+                Console.WriteLine($"bell serve --f: stopping current holder (pid {holderPid} — {holderDesc})…");
+                if (Posix.Kill(holderPid, 15) != 0)
+                { Console.Error.WriteLine($"bell serve --f: cannot signal pid {holderPid} (another user's server?) — giving up"); return 3; }
+                if (!WaitProcessGone(holderPid, 12_000)) // serve drain budget is 5 s; generous margin
+                { Console.Error.WriteLine($"bell serve --f: pid {holderPid} still up after 12s (stuck drain?) — giving up"); return 3; }
+            }
+            // holder gone (or was stale) — claim it; one retry covers a race with another starter
+            if (!TryAcquire())
+            { Console.Error.WriteLine($"bell serve: lock still held after --f takeover attempt (race?) — try again"); return 3; }
+        }
+        else
+        {
+            TryHolderPid(out _, out string holder);
+            Console.Error.WriteLine($"bell serve: REFUSED — another bell serve holds the machine lock {lockPath}\n  holder (last claimed): {holder}\n  one server per machine (docs/OPS.md §1)\n  to replace it: bell serve --f  |  to stop it: bell stop  |  to coexist: TMPDIR=/tmp/bell2 bell serve");
+            return 3;
+        }
     }
 
     try
@@ -550,27 +581,48 @@ static string ServeLockDir() => OperatingSystem.IsWindows()
     ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "bellows")
     : Path.GetTempPath();
 
+// Holder pid + description from the lock's companion info file (falls back to the lock itself).
+static bool TryHolderPid(out int pid, out string holder)
+{
+    pid = -1;
+    holder = "";
+    string base_ = Path.Combine(ServeLockDir(), "bellows.serve.lock");
+    string raw = "";
+    try { raw = File.ReadAllText(base_ + ".info").Trim(); }
+    catch { try { raw = File.ReadAllText(base_).Trim(); } catch { } }
+    if (raw.Length == 0)
+        return false;
+    holder = raw;
+    string first = raw.Split(' ')[0];
+    return int.TryParse(first, out pid) && pid > 0;
+}
+
+static bool WaitProcessGone(int pid, int timeoutMs)
+{
+    for (int waited = 0; waited < timeoutMs; waited += 100)
+    {
+        bool alive;
+        if (OperatingSystem.IsWindows())
+        {
+            try { alive = !System.Diagnostics.Process.GetProcessById(pid).HasExited; }
+            catch { alive = false; } // ArgumentException: no such process
+        }
+        else
+            alive = Posix.Kill(pid, 0) == 0; // ESRCH => gone
+        if (!alive)
+            return true;
+        Thread.Sleep(100);
+    }
+    return false;
+}
+
 static int StopServe(Dictionary<string, string?> o)
 {
     // The operator's answer to "kill the running server" when it has no terminal you can Ctrl-C
     // (detached soak, systemd-less daemon, another shell): SIGTERM the lock holder so it drains.
-    string lockPath = Path.Combine(ServeLockDir(), "bellows.serve.lock");
-    int pid = -1;
-    string holder = "";
-    try { holder = File.ReadAllText(lockPath + ".info").Trim(); }
-    catch { /* info companion absent — fall through to the lock file itself */ }
-    if (holder.Length == 0)
+    if (!TryHolderPid(out int pid, out _))
     {
-        try { holder = File.ReadAllText(lockPath).Trim(); } catch { }
-    }
-    string first = holder.Length > 0 ? holder.Split(' ')[0] : "";
-    int.TryParse(first, out pid);
-
-    if (pid <= 0)
-    {
-        // No readable holder. The lock file may be stale (holder crashed) — but the OS already
-        // dropped any real flock on process exit, so a fresh serve would simply win. Report clean.
-        Console.WriteLine(File.Exists(lockPath)
+        Console.WriteLine(File.Exists(Path.Combine(ServeLockDir(), "bellows.serve.lock"))
             ? "bell stop: no server pid recorded in the lock — nothing to stop (a new serve can bind freely)"
             : "bell stop: no server is running");
         return 0;
@@ -583,19 +635,15 @@ static int StopServe(Dictionary<string, string?> o)
     // SIGTERM (15): bell serve has a PosixSignalRegistration handler → graceful drain, exit 0.
     if (Posix.Kill(pid, 15) != 0)
     {
-        int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        int err = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
         if (err == 3) // ESRCH
         { Console.WriteLine($"bell stop: pid {pid} already gone (stale lock)"); return 0; }
         Console.Error.WriteLine($"bell stop: kill({pid},SIGTERM) failed errno={err} ({(err == 1 ? "EPERM — different user?" : "see errno")})");
         return 1;
     }
-    // Confirm the drain, briefly, so scripts get a real "stopped" signal.
-    for (int i = 0; i < 100; i++)
-    {
-        if (Posix.Kill(pid, 0) != 0) { Console.WriteLine($"bell stop: server pid {pid} drained and exited"); return 0; }
-        Thread.Sleep(100);
-    }
-    Console.Error.WriteLine($"bell stop: SIGTERM sent to pid {pid} but it is still up after 10s (stuck drain? client backlog?)");
+    if (WaitProcessGone(pid, 12_000))
+    { Console.WriteLine($"bell stop: server pid {pid} drained and exited"); return 0; }
+    Console.Error.WriteLine($"bell stop: SIGTERM sent to pid {pid} but it is still up after 12s (stuck drain? client backlog?)");
     return 1;
 }
 

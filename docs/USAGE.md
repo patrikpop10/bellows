@@ -96,6 +96,8 @@ Notes:
 - `bell stop`: graceful shutdown of the running server via its lock-file pid (SIGTERM → drain → exit 0).
   Needed because Ctrl-C only reaches a serve attached to your terminal — a detached/soak server ignores
   `kill -INT` (.NET needs a console for SIGINT dispatch). Exit 0 = stopped or none was running.
+- `bell serve --f` (or `--force`): replace the running serve in one step — graceful stop of the holder,
+  then start. Refuses instead of fighting if the holder won't drain; never SIGKILLs.
 - `bell update [--check] [--to TAG]`: self-replaces this binary from GitHub Releases, verifying
   the archive against `checksums.txt` before swap (atomic same-dir rename on Unix; Windows stages
   `bell.exe.new` beside the running exe). `--check` is a scriptable probe — exit 0 = current,

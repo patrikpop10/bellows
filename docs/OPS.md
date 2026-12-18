@@ -20,16 +20,23 @@ the bound port is printed at startup and served at `/varz`.)
 
 `bell serve` takes a machine-wide advisory lock (`bellows.serve.lock` in the temp dir — `/tmp` by
 default, honors `TMPDIR`; ProgramData on Windows) for the lifetime of the handle — the OS
+releases it on any exit, `kill -9` included, so there is no stale-lock recovery. A second serve
+REFUSES to start (exit 3) and prints the holder's pid/id/port. Containers and per-user dev boxes
+get the guarantee for free; to run two brokers on one host deliberately, use a container per
+broker or an isolated `TMPDIR` (the lock is per-filesystem).
 
-**Stopping it:** from the terminal that launched it, Ctrl-C (SIGINT) drains — but only when a real
-terminal is attached. A detached/backgrounded server (`setsid`, `nohup`, systemd-less daemon, the
-soak harness) has **no console, and .NET does not deliver `kill -INT` to a managed handler without
-one** — so Ctrl-C/`kill -INT` there is a no-op by runtime design. Use **`bell stop`**: it reads the
-holder pid from the lock file and sends SIGTERM, which the serve handles with its normal graceful
-drain. (SIGTERM also always works if you know the pid: `kill -TERM <pid>`.) releases it on any exit, `kill -9` included,
-so there is no stale-lock recovery. A second serve REFUSES to start (exit 3) and prints the
-holder's pid/id/port. Containers and per-user dev boxes get the guarantee for free; to run two
-brokers on one host deliberately, use a container per broker (the lock is per-filesystem).
+**Restarting over a running server: `bell serve --f`** (or `--force`) — one step: SIGTERM the lock
+holder, wait for its graceful drain (max 12 s), then start and claim the lock. Never SIGKILL: if
+the holder won't die, `--f` refuses rather than fights. Caveat: a supervisor-style script that
+auto-restarts its server (e.g. the soak harness) will simply re-take the lock seconds later —
+stop the script first.
+
+**Stopping a server you can't Ctrl-C:** from the launching terminal, Ctrl-C (SIGINT) drains — but
+only with a real terminal attached. A detached/backgrounded server (`setsid`, `nohup`,
+systemd-less daemon, the soak harness) has **no console, and .NET does not deliver `kill -INT` to
+a managed handler without one** — so Ctrl-C/`kill -INT` there is a no-op by runtime design. Use
+**`bell stop`**: it reads the holder pid from the lock file and sends SIGTERM, which the serve
+handles with its normal graceful drain. (Given the pid, `kill -TERM <pid>` always works too.)
 
 `bell sub` exits nonzero the moment its connection dies (server drained/crashed/lost) — it never
 hangs on a finished socket. The client primitive is `BellowsClient.Closed` (reason as result).
