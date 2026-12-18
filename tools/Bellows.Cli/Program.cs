@@ -61,6 +61,7 @@ void PrintUsage()
           bell --version | version
           bell serve  [--port 4222] [--token T] [--max-payload N] [--id NAME]
                       [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N]
+                      [--auth-ms N]
           bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]
           bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port] [--token T]
           bell req    SUBJECT [MESSAGE] [--url host:port] [--token T]
@@ -116,6 +117,7 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
         WorkerCount = int.Parse(Flag("workers", "BELLOWS_WORKERS") ?? "0"),
         PinWorkers = o.ContainsKey("pin") || Env("BELLOWS_PIN") is not null,
         OpsPort = int.TryParse(Flag("ops-port", "BELLOWS_OPS_PORT"), out int ops) ? ops : -1,
+        AuthTimeoutMs = int.Parse(Flag("auth-ms", "BELLOWS_AUTH_MS") ?? "1000"),
     };
     if ((Flag("max-payload", "BELLOWS_MAX_PAYLOAD") is string mp))
         cfg = cfg with { MaxPayload = int.Parse(mp) };

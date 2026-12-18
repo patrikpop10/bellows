@@ -12,7 +12,8 @@ bell serve [--port 4222] [--token T] [--id NAME] [--max-payload N]
 
 Configuration precedence: **flag > env > default**. Env names: `BELLOWS_PORT`, `BELLOWS_TOKEN`,
 `BELLOWS_ID`, `BELLOWS_MAX_PAYLOAD`, `BELLOWS_ENGINE`, `BELLOWS_WORKERS`, `BELLOWS_PIN`,
-`BELLOWS_OPS_PORT`. (`--ops-port`/`BELLOWS_OPS_PORT`: `-1`/unset = disabled, `0` = ephemeral —
+`BELLOWS_OPS_PORT`, `BELLOWS_AUTH_MS` (auth deadline, default 1000 — CI runners and cold caches
+want more; see OPS §6 drain). (`--ops-port`/`BELLOWS_OPS_PORT`: `-1`/unset = disabled, `0` = ephemeral —
 the bound port is printed at startup and served at `/varz`.)
 
 ### systemd unit

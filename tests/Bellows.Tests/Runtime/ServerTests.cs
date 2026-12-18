@@ -210,9 +210,12 @@ public class ServerTests
             int settled = Volatile.Read(ref got);
             await Task.Delay(200); // settle window for the no-more-deliveries claim
             Assert.True(settled < 1_500, $"silent-drop regression: subscriber consumed {settled}/2000 of a saturated flood");
-            // pool quiescence is an EVENTUAL state on slow runners (final CLOSE frames can still
-            // be in the writer's hands) — converge, don't snapshot (M6 CI lesson)
-            Assert.True(await WaitUntil(() => server.Pool.Outstanding == 0, 3000),
+            // Pool quiescence is an AFTER-TEARDOWN invariant, not an in-flight one: a policy-closed
+            // writer legitimately holds its last staged frames until the owner thread is scheduled
+            // (starved CI runners stretch that past seconds). Assert the leak claim where it lives.
+            await sub.DisposeAsync();
+            await pub.DisposeAsync();
+            Assert.True(await WaitUntil(() => server.Pool.Outstanding == 0, 5000),
                 $"pool debt after slow-consumer teardown: {server.Pool.Outstanding}");
         }
     }

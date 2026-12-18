@@ -354,13 +354,18 @@ public sealed class BellowsClient : IAsyncDisposable
         {
             Fault(we);
         }
-#if BELL_TRACE_NOTIFY
-        catch (Exception we2)
+        catch (Exception e)
         {
-            Console.Error.WriteLine($"[pump] FAULT: {we2.GetType().Name}: {we2.Message}");
-            Fault(we2);
-        }
+            // PRODUCT FIX (M6): unexpected pump exceptions previously faulted the pump task
+            // SILENTLY (unobserved, only surfaced in trace builds): the connection stopped
+            // reading while publishes still "succeeded" into a dead socket — the M6
+            // RingSaturation debt's true mechanism. Record + fault loudly.
+            _closeDetail ??= $"pump fault: {e.GetType().Name}: {e.Message}";
+#if BELL_TRACE_NOTIFY
+            Console.Error.WriteLine($"[pump] FAULT: {e.GetType().Name}: {e.Message}");
 #endif
+            Fault(e);
+        }
         finally
         {
             // close OUR socket on exit (EOF or fault): the server's reader must see FIN promptly

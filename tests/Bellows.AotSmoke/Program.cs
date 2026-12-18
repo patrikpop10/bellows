@@ -77,7 +77,7 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
 
 // 7. M2 server: live loopback handshake + ring-backed echo + MsgBuf accounting, under NativeAOT
 {
-    var server = new Bellows.Runtime.Server(new Bellows.Runtime.ServerConfig { ServerId = "bellows-01" });
+    var server = new Bellows.Runtime.Server(new Bellows.Runtime.ServerConfig { ServerId = "bellows-01", AuthTimeoutMs = 10_000 });
     await server.StartAsync(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
     await using (server)
     {
@@ -101,7 +101,7 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
 
 // 8. M3 router: cross-connection fan-out + wildcard trie under NativeAOT
 {
-    var server = new Bellows.Runtime.Server();
+    var server = new Bellows.Runtime.Server(new Bellows.Runtime.ServerConfig { AuthTimeoutMs = 10_000 });
     await server.StartAsync(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
     await using (server)
     {
@@ -131,6 +131,7 @@ if (Anvil.Interop.Os.IsLinux)
     {
         Engine = Bellows.Runtime.ServerEngine.EpollReactor,
         WorkerCount = 2, // force cross-worker ownership: both subscribers + publisher land on 2 workers
+        AuthTimeoutMs = 10_000, // CI runners accept at their own pace (M6 arm64 finding)
     });
     await server.StartAsync(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
     await using (server)
