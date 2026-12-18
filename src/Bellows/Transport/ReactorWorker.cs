@@ -308,6 +308,22 @@ internal sealed unsafe class ReactorWorker : IDisposable
 
     internal void Unregister(int fd) => _conns.Remove(fd);
 
+    /// <summary>M5 drain: stop accepting (epoll auto-removes closed fds; SO_REUSEPORT peers
+    /// keep their own listeners, the kernel moves on without us).</summary>
+    public void CloseListener()
+    {
+        int fd = Interlocked.Exchange(ref _listener, -1);
+        if (fd >= 0)
+            Native.close(fd);
+    }
+
+    public void DrainConns()
+    {
+        foreach (int fd in _conns.Keys.ToArray())
+            if (_conns.TryGetValue(fd, out ReactorConn? conn))
+                conn.DrainClose();
+    }
+
     public void DumpStates(System.Text.StringBuilder sb)
     {
         foreach (var (fd, c) in _conns)

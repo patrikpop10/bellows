@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -56,6 +57,7 @@ internal sealed class Conn : IDeliveryTarget
     private TaskCompletionSource? _wake;                              // writer park slot (B11)
     private int _closed;                                              // 0 live, 1 closing
     private int _ringDead;
+    private volatile bool _drain;                                     // M5: close AFTER the backlog drains
     private long _enqueueGate;                                        // mini-epoch: in-flight remote enqueues
     private long _pendingBytes;
     private volatile bool _welcomed;
@@ -418,6 +420,9 @@ internal sealed class Conn : IDeliveryTarget
     /// dead and waits for the gate to drain before disposal (DESIGN §18 reclamation note).</summary>
     public bool EnqueueRemote(long buf)
     {
+        long t0 = _server.Config.RecordLatency ? Stopwatch.GetTimestamp() : 0;
+        try
+        {
         if (Volatile.Read(ref _ringDead) != 0 || IsClosed)
             return false;
         Interlocked.Increment(ref _enqueueGate);
@@ -446,6 +451,12 @@ internal sealed class Conn : IDeliveryTarget
         finally
         {
             Interlocked.Decrement(ref _enqueueGate);
+        }
+        }
+        finally
+        {
+            if (t0 != 0)
+                _server.HistEnqueue.RecordTick(t0);
         }
     }
 
@@ -516,6 +527,14 @@ internal sealed class Conn : IDeliveryTarget
                 if (IsClosed)
                 {
                     Volatile.Write(ref _wake, null);
+                    break;
+                }
+                if (_drain)
+                {
+                    // M5 drain: ring is empty, backlog is on the wire — CLOSE(Shutdown) then go.
+                    // The reader keeps draining inbound bytes until EOF (NATS drain semantics).
+                    Volatile.Write(ref _wake, null);
+                    SendCloseSync(CloseReason.Shutdown, "server draining");
                     break;
                 }
                 await Task.WhenAny(tcs.Task, _stopped.Task);
@@ -674,6 +693,14 @@ internal sealed class Conn : IDeliveryTarget
             Volatile.Read(ref _wake)?.TrySetResult();
             _io.ShutdownSend();
         }
+    }
+
+    /// <summary>M5 drain: finish the backlog, then CLOSE(Shutdown) at the writer's next park
+    /// point. A parked writer is woken through the same B11 wake slot the router uses.</summary>
+    public void DrainClose()
+    {
+        _drain = true;
+        Volatile.Read(ref _wake)?.TrySetResult();
     }
 
     public void Abort()

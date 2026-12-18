@@ -46,11 +46,14 @@ void PrintUsage()
     Console.WriteLine("""
         bell — Bellows broker CLI (BWP v0)
           bell serve  [--port 4222] [--token T] [--max-payload N] [--id NAME]
+                      [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N]
           bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]
           bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port] [--token T]
           bell req    SUBJECT [MESSAGE] [--url host:port] [--token T]
           bell ping   [--url host:port]
-          bell bench  [--msgs 100000] [--size 128] [--embedded] [--url host:port]
+          bell bench  [--msgs N] [--size N] [--embedded] [--url host:port]
+                      [--engine bcl|epoll] [--workers N] [--pin]
+                      [--pub-conns N] [--sub-conns N (0=ingest)] [--window N] [--subject S]
         """);
 }
 
@@ -84,26 +87,38 @@ IPEndPoint Endpoint(Dictionary<string, string?> o)
 
 async Task<int> ServeAsync(Dictionary<string, string?> o)
 {
+    // config discipline (DESIGN §1/B14): flags win, env fills gaps — no files, no reflection,
+    // nothing dynamic; a container needs exactly these six knobs.
+    string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;
+    string? Flag(string name, string envName) =>
+        o.TryGetValue(name, out string? v) && v is not null ? v : Env(envName);
+
     var cfg = new ServerConfig
     {
-        Port = o.TryGetValue("port", out string? port) && port is not null ? int.Parse(port) : 4222,
-        AuthToken = o.GetValueOrDefault("token"),
-        ServerId = o.GetValueOrDefault("id") ?? Environment.MachineName,
-        Engine = o.GetValueOrDefault("engine") == "epoll" ? ServerEngine.EpollReactor : ServerEngine.BclAsync,
-        WorkerCount = o.TryGetValue("workers", out string? wc) && wc is not null ? int.Parse(wc) : 0,
-        PinWorkers = o.ContainsKey("pin"),
+        Port = int.Parse(Flag("port", "BELLOWS_PORT") ?? "4222"),
+        AuthToken = Flag("token", "BELLOWS_TOKEN"),
+        ServerId = Flag("id", "BELLOWS_ID") ?? Environment.MachineName,
+        Engine = (Flag("engine", "BELLOWS_ENGINE") == "epoll") ? ServerEngine.EpollReactor : ServerEngine.BclAsync,
+        WorkerCount = int.Parse(Flag("workers", "BELLOWS_WORKERS") ?? "0"),
+        PinWorkers = o.ContainsKey("pin") || Env("BELLOWS_PIN") is not null,
+        OpsPort = int.TryParse(Flag("ops-port", "BELLOWS_OPS_PORT"), out int ops) ? ops : -1,
     };
-    if (o.TryGetValue("max-payload", out string? mp) && mp is not null)
+    if ((Flag("max-payload", "BELLOWS_MAX_PAYLOAD") is string mp))
         cfg = cfg with { MaxPayload = int.Parse(mp) };
 
     var server = new Server(cfg);
     await server.StartAsync(new IPEndPoint(IPAddress.Any, cfg.Port));
-    Console.WriteLine($"bell serve: {cfg.ServerId} on :{server.Port} (BWP v0)");
+    Console.WriteLine($"bell serve: {cfg.ServerId} on :{server.Port} (BWP v0)" +
+        (cfg.OpsPort >= 0 ? $" ops :{server.OpsHttpPort}" : ""));
 
     var stop = new TaskCompletionSource();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.TrySetResult(); };
+    // MUST hold the registration: a finalized PosixSignalRegistration unregisters the handler
+    // and SIGTERM falls back to default-terminate (live check: rc=143 in 2 ms)
+    using var sigterm = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+        System.Runtime.InteropServices.PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; stop.TrySetResult(); });
     await stop.Task;
-    await server.StopAsync();
+    await server.DrainAsync(TimeSpan.FromSeconds(5));
     return 0;
 }
 

@@ -99,6 +99,22 @@ internal sealed unsafe class ReactorServer : IDisposable
         return sb.ToString();
     }
 
+    /// <summary>M5 drain: workers keep serving existing conns but accept no new ones (the
+    /// listener fds leave the picture entirely — closing them unregisters from epoll).</summary>
+    public void StopAccept()
+    {
+        foreach (var w in _workers)
+            w?.CloseListener();
+    }
+
+    /// <summary>M5 drain: CLOSE(Shutdown) intent on every conn — each owner flushes its backlog
+    /// first, then tears down (the existing policy-close ordering, invoked deliberately).</summary>
+    public void DrainAll()
+    {
+        foreach (var w in _workers)
+            w?.DrainConns();
+    }
+
     public void Stop()
     {
         foreach (var w in _workers)

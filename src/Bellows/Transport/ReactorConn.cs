@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -375,6 +376,9 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
 
     public bool EnqueueRemote(long buf)
     {
+        long t0 = _server.Config.RecordLatency ? Stopwatch.GetTimestamp() : 0;
+        try
+        {
         if (Volatile.Read(ref _ringDead) != 0 || IsClosed)
             return false;
         // gate fences REMOTE enqueuers against Die()'s drain; owner-thread calls are already
@@ -417,6 +421,12 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
         finally
         {
             if (foreign) Interlocked.Decrement(ref _gate);
+        }
+        }
+        finally
+        {
+            if (t0 != 0)
+                _server.HistEnqueue.RecordTick(t0);
         }
     }
 
@@ -716,6 +726,9 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
             Frames.WriteClose(ref w, p.r, msg);
         }, (reason, message));
     }
+
+    /// <summary>M5 drain: deliberate policy close — backlog first, CLOSE(Shutdown), FIN.</summary>
+    public void DrainClose() => QueueClose(CloseReason.Shutdown, "server draining");
 
     public void Close() => Die();
 

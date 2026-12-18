@@ -15,22 +15,24 @@ namespace Bellows.Client;
 /// </summary>
 public sealed class BellowsClient : IAsyncDisposable
 {
-    private readonly Socket _sock;
+    private Socket _sock;
     private readonly ClientOptions _opts;
     private readonly object _lock = new();
-    private readonly WireBuffer _rx = new();
+    private WireBuffer _rx = new();
     private readonly byte[] _readBuf = new byte[16 * 1024];
     private byte[] _pend = new byte[64 * 1024];   // publish staging: coalesces frames per Send
     private int _pendLen;
     private readonly Dictionary<string, uint> _subjectAliases = [];          // client-side REG space
     private readonly Dictionary<uint, string> _serverAliases = [];           // server-side REG space
-    private readonly Dictionary<uint, (Action<BellowsMessage> Handler, string Subject)> _subs = [];
+    private readonly Dictionary<uint, (Action<BellowsMessage> Handler, string Subject, string? Queue, bool Raw)> _subs = [];
     private readonly HashSet<uint> _rawSids = [];
+    private IPEndPoint? _endpoint;                 // remembered for AutoReconnect (M5)
+    private int _reconnecting;                     // 0/1: single reconnect loop guard
 
     /// <summary>Sink for SubscribeRaw deliveries.</summary>
     public Action<ReadOnlySpan<byte>>? OnRawDelivery { get; set; }
     private readonly Dictionary<ulong, TaskCompletionSource<bool>> _pongs = [];
-    private readonly TaskCompletionSource<ServerInfo> _welcomeTcs =
+    private TaskCompletionSource<ServerInfo> _welcomeTcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _lifetime = new();
     private FrameLimits _limits = FrameLimits.Default;
@@ -60,6 +62,7 @@ public sealed class BellowsClient : IAsyncDisposable
         options ??= new ClientOptions();
         var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         var client = new BellowsClient(sock, options);
+        client._endpoint = endpoint;
         try
         {
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(client._lifetime.Token);
@@ -89,7 +92,7 @@ public sealed class BellowsClient : IAsyncDisposable
         {
             FlushPendingLocked();
             uint sid = _nextSid++;
-            _subs[sid] = (_ => { }, subject);
+            _subs[sid] = (_ => { }, subject, queue, Raw: true);
             _rawSids.Add(sid);
             uint subjAlias = EnsureAliasLocked(subject);
             uint queueAlias = queue is null ? 0 : EnsureAliasLocked(queue);
@@ -112,7 +115,7 @@ public sealed class BellowsClient : IAsyncDisposable
             uint sid = _nextSid++;
             uint subjAlias = EnsureAliasLocked(subject);
             uint queueAlias = queue is null ? 0 : EnsureAliasLocked(queue);
-            _subs[sid] = (handler, subject);
+            _subs[sid] = (handler, subject, queue, Raw: false);
             byte[] buf = new byte[Bwp.FrameHeaderSize + SubFixed.WireSize];
             var w = new BinWriter(buf);
             Frames.WriteSub(ref w, sid, SubjectRef.OfAlias(subjAlias),
@@ -315,11 +318,12 @@ public sealed class BellowsClient : IAsyncDisposable
 
     private async Task PumpAsync()
     {
+        var sock = _sock; // THIS pump's socket: a later AutoReconnect swaps _sock; we own ours
         try
         {
             while (true)
             {
-                int n = await _sock.ReceiveAsync(_readBuf, SocketFlags.None, _lifetime.Token).ConfigureAwait(false);
+                int n = await sock.ReceiveAsync(_readBuf, SocketFlags.None, _lifetime.Token).ConfigureAwait(false);
                 if (n == 0)
                     break; // server closed
 
@@ -357,6 +361,16 @@ public sealed class BellowsClient : IAsyncDisposable
             Fault(we2);
         }
 #endif
+        finally
+        {
+            // close OUR socket on exit (EOF or fault): the server's reader must see FIN promptly
+            // after a drain — a lingering half-open client socket would hold the conn past its
+            // budget until Abort() turned the shutdown into an RST (M5: that ate the backlog)
+            try { sock.Dispose(); }
+            catch (SocketException)
+            {
+            }
+        }
     }
 
     private void HandleFrame(RawFrame f)
@@ -404,7 +418,8 @@ public sealed class BellowsClient : IAsyncDisposable
                 {
                     if (!_subs.TryGetValue(d.Sid, out var rec))
                         return; // §6: stale sid = silent drop
-                    (handler, recSubject) = rec;
+                    handler = rec.Handler;
+                    recSubject = rec.Subject;
                     if (d.SubjMode != RefMode.Inline)
                         _serverAliases.TryGetValue(d.SubjAlias, out bound);
                 }
@@ -542,6 +557,100 @@ public sealed class BellowsClient : IAsyncDisposable
         }
         foreach (var tcs in pending)
             tcs.TrySetException(e);
+        // M5 AutoReconnect: exactly one loop per unplanned loss; dispose (guard set) never retries
+        if (_opts.AutoReconnect && Volatile.Read(ref _disposeGuard) == 0
+            && Volatile.Read(ref _state) == 1
+            && Interlocked.CompareExchange(ref _reconnecting, 1, 0) == 0)
+            _ = Task.Run(ReconnectLoopAsync);
+    }
+
+    private async Task ReconnectLoopAsync()
+    {
+        var backoff = _opts.ReconnectBackoff;
+        try
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                if (_lifetime.IsCancellationRequested || Volatile.Read(ref _disposeGuard) != 0)
+                    return;
+                if (_opts.ReconnectAttempts > 0 && attempt >= _opts.ReconnectAttempts)
+                {
+                    Volatile.Write(ref _state, 2); // exhausted: permanent ConnectionClosed on use
+                    return;
+                }
+                await Task.Delay(backoff, _lifetime.Token).ConfigureAwait(false);
+                backoff = TimeSpan.FromTicks(Math.Min(backoff.Ticks * 2, _opts.ReconnectMaxBackoff.Ticks));
+                Socket? s = null;
+                try
+                {
+                    s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                    using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                    connectCts.CancelAfter(_opts.ConnectTimeout);
+                    await s.ConnectAsync(_endpoint!, connectCts.Token).ConfigureAwait(false);
+                    TaskCompletionSource<ServerInfo> welcome;
+                    lock (_lock)
+                    {
+                        _sock = s;
+                        s = null; // owned by the client now
+                        _rx = new WireBuffer();
+                        _pendLen = 0;
+                        _subjectAliases.Clear();   // fresh REG space on the new session
+                        _serverAliases.Clear();
+                        _nextAlias = 1;
+                        _closeDetail = null;
+                        welcome = new TaskCompletionSource<ServerInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _welcomeTcs = welcome;
+                        Volatile.Write(ref _state, 0);
+                        _pump = Task.Run(PumpAsync);
+                    }
+                    // PROTOCOL §4: only START is legal pre-WELCOME — replay strictly after it.
+                    await welcome.Task.WaitAsync(_opts.ConnectTimeout + _opts.ConnectTimeout)
+                                  .ConfigureAwait(false);
+                    lock (_lock)
+                        ReplaySubsLocked();
+                    _opts.OnReconnected?.Invoke();
+                    return;
+                }
+                catch (OperationCanceledException)
+                {
+                    s?.Dispose();
+                    return; // disposed mid-flight
+                }
+                catch (Exception)
+                {
+                    s?.Dispose();
+                    Volatile.Write(ref _state, 1);
+                    if (_lifetime.IsCancellationRequested)
+                        return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            Volatile.Write(ref _reconnecting, 0);
+        }
+    }
+
+    /// <summary>Re-issue REG+SUB for every live subscription on the new session (M5). Same sids —
+    /// the server session is fresh, and handler/raw routing on this side never changed.</summary>
+    private void ReplaySubsLocked()
+    {
+        foreach ((uint sid, var rec) in _subs)
+        {
+            uint subjAlias = EnsureAliasLocked(rec.Subject);
+            uint queueAlias = rec.Queue is null ? 0 : EnsureAliasLocked(rec.Queue);
+            byte[] buf = new byte[Bwp.FrameHeaderSize + SubFixed.WireSize];
+            var w = new BinWriter(buf);
+            Frames.WriteSub(ref w, sid,
+                SubjectRef.OfAlias(subjAlias),
+                rec.Queue is null ? SubjectRef.None : SubjectRef.OfAlias(queueAlias));
+            SendLocked(buf, w.Position);
+        }
+        if (_pendLen != 0)
+            FlushPendingLocked();
     }
 }
 

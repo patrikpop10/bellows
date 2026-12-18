@@ -22,6 +22,16 @@ public sealed record ClientOptions
     public string? Password { get; init; }
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(5);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>M5: after an unexpected transport loss, reconnect with exponential backoff and
+    /// replay every live subscription (sid-stable). Publishes attempted while the link is down
+    /// throw — at-most-once stays explicit, never silently dropped-then-queued.</summary>
+    public bool AutoReconnect { get; init; }
+    public TimeSpan ReconnectBackoff { get; init; } = TimeSpan.FromMilliseconds(50);
+    public TimeSpan ReconnectMaxBackoff { get; init; } = TimeSpan.FromSeconds(2);
+    /// <summary>0 = retry forever until disposed.</summary>
+    public int ReconnectAttempts { get; init; }
+    /// <summary>Invoked on the reconnect task after a successful re-handshake + replay.</summary>
+    public Action? OnReconnected { get; init; }
 }
 
 /// <summary>Server handshake facts, learned from HELLO/WELCOME.</summary>

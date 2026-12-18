@@ -34,6 +34,11 @@ public sealed record ServerConfig
     /// <summary>Byte budget for in-flight deliveries before the connection is declared slow (B10).</summary>
     public long MaxPendingBytes { get; init; } = 8L << 20;
     public Caps Caps { get; init; } = Caps.None;
+    /// <summary>Ops HTTP port (/varz + /healthz, DESIGN §1 M5): -1 = disabled, 0 = ephemeral.</summary>
+    public int OpsPort { get; init; } = -1;
+    /// <summary>B15 hot-path latency histogram (EnqueueRemote fan-out cost). Costs ~2 clock
+    /// reads + 2 interlocked adds per delivery; disable only to measure its own overhead.</summary>
+    public bool RecordLatency { get; init; } = true;
 }
 
 
@@ -54,6 +59,19 @@ public sealed class Server : IAsyncDisposable
     public ServerConfig Config { get; }
     public ServerStats Stats { get; } = new();
     public int LiveSubscriptions => Router?.ActiveSubscriptions ?? 0;
+
+    /// <summary>Drain mode (M5): accepting no new connections, every conn gets CLOSE(Shutdown)
+    /// after its delivery backlog; /healthz answers 503. Readers KEEP parsing until the conn
+    /// closes — hard-stopping them is StopAsync's job, not drain's (a stopped parse loop
+    /// silently drops the very backlog drain promises to deliver).</summary>
+    public volatile bool DrainRequested;
+
+    /// <summary>B15: delivery fan-out latency histogram (EnqueueRemote gate→return, µs buckets).</summary>
+    internal readonly FixedHistogram HistEnqueue = new();
+    private OpsServer? _ops;
+
+    /// <summary>Bound ops port (0 when disabled).</summary>
+    public int OpsHttpPort => _ops?.Port ?? 0;
 
     /// <summary>Reactor introspection for the bake-off; empty for BCL engine.</summary>
     public string ReactorDump()
@@ -91,6 +109,8 @@ public sealed class Server : IAsyncDisposable
     public Task StartAsync(IPEndPoint? bind = null)
     {
         Router = new Routing.Router(this);
+        if (Config.OpsPort >= 0)
+            _ops = new OpsServer(this, new IPEndPoint(IPAddress.Loopback, Config.OpsPort));
         if (Config.Engine == ServerEngine.EpollReactor)
         {
             if (!Anvil.Interop.Os.IsLinux)
@@ -157,6 +177,11 @@ public sealed class Server : IAsyncDisposable
     public async Task StopAsync()
     {
         StoppingRequested = true;
+        if (_ops is not null)
+        {
+            await _ops.DisposeAsync().ConfigureAwait(false);
+            _ops = null;
+        }
         if (_reactor is not null)
         {
             _reactor.Stop();
@@ -202,6 +227,32 @@ public sealed class Server : IAsyncDisposable
         Router.Dispose();
         if (_ownsPool)
             Pool.Dispose();
+    }
+
+    /// <summary>Graceful drain (M5): stop accepting, CLOSE(Shutdown) every conn AFTER its
+    /// delivery backlog drains, join within <paramref name="budget"/>, then full stop. Clients
+    /// with AutoReconnect re-establish elsewhere; the wire carries the reason (§7 table).</summary>
+    public async Task DrainAsync(TimeSpan budget)
+    {
+        DrainRequested = true;
+        if (Config.Engine == ServerEngine.EpollReactor)
+        {
+            _reactor?.StopAccept();
+            _reactor?.DrainAll();
+        }
+        else
+        {
+            _cts.Cancel(); // stop accepting
+            Conn[] conns;
+            lock (_connsLock)
+                conns = [.. _conns];
+            foreach (var c in conns)
+                c.DrainClose();
+        }
+        var deadline = Environment.TickCount64 + Math.Max(1, (long)budget.TotalMilliseconds);
+        while (Volatile.Read(ref Stats.ActiveConnections) > 0 && Environment.TickCount64 < deadline)
+            await Task.Delay(25).ConfigureAwait(false);
+        await StopAsync().ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
