@@ -181,6 +181,31 @@ public class ServerTests
 
     [Theory]
     [MemberData(nameof(Engines))]
+    public async Task RequestAsync_Carries_Inbox_Awaits_Reply(ServerEngine engine)
+    {
+        // Regression gate (found by the Bellows.Messaging P2 wiring): RequestAsync subscribed
+        // the inbox but published WITHOUT replyTo, so no responder could ever answer — and no
+        // CI leg had awaited one, latent until a real round-trip test existed (DESIGN B2 lesson).
+        var server = await StartServerAsync(engine);
+        await using (server)
+        {
+            await using var responder = await ConnectAsync(server);
+            responder.Subscribe("svc.echo", m =>
+            {
+                Assert.NotNull(m.ReplyTo); // the v0 rule: reply ref travels inline, echoed by DELIVER
+                responder.Publish(m.ReplyTo!, m.Payload);
+            });
+            Assert.True(await WaitUntil(() => server.HasMatchingSubscriptions("svc.echo"), 2000),
+                "responder subscription never visible to the router");
+
+            await using var requester = await ConnectAsync(server);
+            var reply = await requester.RequestAsync("svc.echo", "ping-9"u8.ToArray());
+            Assert.Equal("ping-9"u8.ToArray(), reply.Payload);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Engines))]
     public async Task RingSaturation_ClosesSlowConsumer_NeverSilentDrop(ServerEngine engine)
     {
         // B10/§8 policy gate: an over-budget consumer gets CLOSE(SLOW_CONSUMER) with the

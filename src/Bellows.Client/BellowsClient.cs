@@ -110,6 +110,34 @@ public sealed class BellowsClient : IAsyncDisposable
         }
     }
 
+    /// <summary>Live-view delivery for consumers that decode in place (Bellows.Messaging inline
+    /// lane). <paramref name="payload"/> is a view into the connection's wire buffer — valid only
+    /// for the duration of the call; copy out if you must keep it. The span never crosses an
+    /// await or thread (ref-struct discipline makes misuse a compile error, not a corruption).</summary>
+    public delegate void SpanDelivery(uint sid, string subject, string? replyTo, ReadOnlySpan<byte> payload);
+
+    public uint SubscribeSpan(string subject, SpanDelivery handler, string? queue = null)
+    {
+        EnsureOpen();
+        ArgumentNullException.ThrowIfNull(handler);
+        lock (_lock)
+        {
+            FlushPendingLocked();
+            uint sid = _nextSid++;
+            _spanSubs[sid] = (handler, subject, queue);
+            uint subjAlias = EnsureAliasLocked(subject);
+            uint queueAlias = queue is null ? 0 : EnsureAliasLocked(queue);
+            byte[] buf = new byte[Bwp.FrameHeaderSize + SubFixed.WireSize];
+            var w = new BinWriter(buf);
+            Frames.WriteSub(ref w, sid, SubjectRef.OfAlias(subjAlias),
+                queue is null ? SubjectRef.None : SubjectRef.OfAlias(queueAlias));
+            SendLocked(buf, w.Position);
+            return sid;
+        }
+    }
+
+    private readonly Dictionary<uint, (SpanDelivery Handler, string Subject, string? Queue)> _spanSubs = [];
+
 
     public uint Subscribe(string subject, Action<BellowsMessage> handler, string? queue = null)
     {
@@ -138,7 +166,10 @@ public sealed class BellowsClient : IAsyncDisposable
         {
             FlushPendingLocked();
             if (maxMsgs == 0)
+            {
                 _subs.Remove(sid);
+                _spanSubs.Remove(sid);
+            }
             byte[] buf = new byte[Bwp.FrameHeaderSize + UnsubFixed.WireSize];
             var w = new BinWriter(buf);
             Frames.WriteUnsub(ref w, sid, maxMsgs);
@@ -240,7 +271,10 @@ public sealed class BellowsClient : IAsyncDisposable
         byte[] copy = payload;
         try
         {
-            Publish(subject, copy);
+            // P2-integration bug-fix: the inbox must ride the PUB as replyTo — without it the
+            // DELIVER echoes no reply ref and every request dies on its timeout. (bell req was
+            // on this path all along; no CI leg ever awaited a responder, so it stayed latent.)
+            Publish(subject, copy, replyTo: inbox);
             Flush();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(_opts.RequestTimeout);
@@ -420,6 +454,47 @@ public sealed class BellowsClient : IAsyncDisposable
                 {
                     try { OnRawDelivery?.Invoke(d.Payload); } catch { }
                     return; // raw lane: no allocations
+                }
+                // Span lane (SubscribeSpan): live payload view, no BellowsMessage, no copy (§5).
+                // Subject/reply resolve exactly like the copied lane — alias hits are cached
+                // strings (alloc-free), inline strings decode (rare, request replies).
+                SpanDelivery? spanHandler;
+                string spanSubjectFallback;
+                string? spanBound = null;
+                lock (_lock)
+                {
+                    if (_spanSubs.TryGetValue(d.Sid, out var srec))
+                    {
+                        spanHandler = srec.Handler;
+                        spanSubjectFallback = srec.Subject;
+                        if (d.SubjMode != RefMode.Inline)
+                            _serverAliases.TryGetValue(d.SubjAlias, out spanBound);
+                    }
+                    else
+                    {
+                        spanHandler = null;
+                        spanSubjectFallback = "";
+                    }
+                }
+                if (spanHandler is not null)
+                {
+                    string spanSubject = d.SubjMode switch
+                    {
+                        RefMode.Inline => Encoding.UTF8.GetString(d.SubjInline),
+                        _ => spanBound ?? spanSubjectFallback,
+                    };
+                    string? spanReply = d.ReplyMode == RefMode.Inline && !d.ReplyInline.IsEmpty
+                        ? Encoding.UTF8.GetString(d.ReplyInline)
+                        : null;
+                    try
+                    {
+                        spanHandler(d.Sid, spanSubject, spanReply, d.Payload); // never holds the lock: re-entrancy is legal
+                    }
+                    catch
+                    {
+                        // user handlers must never take down the pump (same rule as the copied lane)
+                    }
+                    return;
                 }
                 Action<BellowsMessage> handler;
                 string recSubject;
@@ -649,6 +724,17 @@ public sealed class BellowsClient : IAsyncDisposable
     private void ReplaySubsLocked()
     {
         foreach ((uint sid, var rec) in _subs)
+        {
+            uint subjAlias = EnsureAliasLocked(rec.Subject);
+            uint queueAlias = rec.Queue is null ? 0 : EnsureAliasLocked(rec.Queue);
+            byte[] buf = new byte[Bwp.FrameHeaderSize + SubFixed.WireSize];
+            var w = new BinWriter(buf);
+            Frames.WriteSub(ref w, sid,
+                SubjectRef.OfAlias(subjAlias),
+                rec.Queue is null ? SubjectRef.None : SubjectRef.OfAlias(queueAlias));
+            SendLocked(buf, w.Position);
+        }
+        foreach ((uint sid, var rec) in _spanSubs) // P3 span lane replays sid-stable like the rest
         {
             uint subjAlias = EnsureAliasLocked(rec.Subject);
             uint queueAlias = rec.Queue is null ? 0 : EnsureAliasLocked(rec.Queue);
