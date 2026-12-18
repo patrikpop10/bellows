@@ -116,6 +116,7 @@ jobs:
             rid: win-x64
     runs-on: ${{ matrix.os }}
     steps:
+      - uses: actions/checkout@v4   # repo context for gh release download (M7 verify gate)
       - name: Download release assets
         env:
           GH_TOKEN: ${{ github.token }}

@@ -105,16 +105,18 @@ jobs:
         run: dotnet publish tools/Bellows.Cli -c Release -r linux-x64
       - name: AOT server <-> JIT client
         run: |
+          # dotnet run --no-build has no apphost since the CLI is PublishAot (apphost skipped)
+          dotnet build tools/Bellows.Cli -c Release
           AOT=./tools/Bellows.Cli/bin/Release/net11.0/linux-x64/publish/Bellows.Cli
           $AOT serve --port 14242 --ops-port -1 & SPID=$!
           sleep 1
-          dotnet run --project tools/Bellows.Cli -c Release --no-build -- ping --url 127.0.0.1:14242
-          dotnet run --project tools/Bellows.Cli -c Release --no-build -- bench --url 127.0.0.1:14242 --subject io.1 --msgs 20000 --size 256 --sub-conns 4 --pub-conns 4
+          dotnet tools/Bellows.Cli/bin/Release/net11.0/Bellows.Cli.dll ping --url 127.0.0.1:14242
+          dotnet tools/Bellows.Cli/bin/Release/net11.0/Bellows.Cli.dll bench --url 127.0.0.1:14242 --subject io.1 --msgs 20000 --size 256 --sub-conns 4 --pub-conns 4
           kill -TERM $SPID; wait $SPID
       - name: JIT server <-> AOT client
         run: |
           AOT=./tools/Bellows.Cli/bin/Release/net11.0/linux-x64/publish/Bellows.Cli
-          dotnet run --project tools/Bellows.Cli -c Release --no-build -- serve --port 14243 --ops-port -1 & SPID=$!
+          dotnet tools/Bellows.Cli/bin/Release/net11.0/Bellows.Cli.dll serve --port 14243 --ops-port -1 & SPID=$!
           sleep 2
           $AOT ping --url 127.0.0.1:14243
           $AOT bench --url 127.0.0.1:14243 --subject io.2 --msgs 20000 --size 256 --sub-conns 4 --pub-conns 4

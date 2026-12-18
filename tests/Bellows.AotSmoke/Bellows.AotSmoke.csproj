@@ -9,7 +9,8 @@
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
   </PropertyGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="$(RuntimeIdentifier.StartsWith('linux-x64')) Or $(RuntimeIdentifier.StartsWith('win-x64')) Or ('$(RuntimeIdentifier)' == '' And $([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()) == 'X64')">
+    <!-- x86-only flag: ilc on arm64 rejects it (M6 CI). Baseline ISA elsewhere. -->
     <IlcArg Include="--instruction-set" />
     <IlcArg Include="x86-64-v3" />
   </ItemGroup>

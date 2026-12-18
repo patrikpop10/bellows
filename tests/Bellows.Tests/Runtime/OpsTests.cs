@@ -160,6 +160,14 @@ public class OpsTests
                 "fan-out never reached the delivery rings");
             // drain: backlog first, CLOSE(Shutdown) after — budget generous
             await server.DrainAsync(TimeSpan.FromSeconds(5));
+            // server-side close != client-side receipt: on slow runners the pump still has the
+            // socket backlog to chew through when DrainAsync returns. Convergence, not sleep
+            // (same lesson as §22's churn quiesce, one layer higher — the ORDER guarantee is
+            // that no message arrives AFTER the close; counts must settle at 50, never 51).
+            Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 50, 3000),
+                $"drain lost deliveries: only {got}/50 reached the client");
+            Assert.Equal(50, Volatile.Read(ref got));
+            await Task.Delay(300); // settle window: nothing may arrive after the CLOSE
             Assert.Equal(50, Volatile.Read(ref got));
             var connectEx = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(server).AsTask());
             Assert.IsAssignableFrom<Exception>(connectEx); // listener gone — no new sessions

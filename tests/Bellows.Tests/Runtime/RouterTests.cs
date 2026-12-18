@@ -242,7 +242,11 @@ public class RouterTests
                 uint s2 = 0;
                 if (wild)
                     s2 = clients[1].Subscribe($"churn.{r}.>", _ => Interlocked.Increment(ref got));
-                await WaitUntil(() => server.HasMatchingSubscriptions($"churn.{r}.a"), 4000);
+                // NOT HasMatchingSubscriptions("churn.{r}.a") — the WILDCARD sub matches the same
+                // subject, so that probe goes true before the '>' SUB lands, and the round
+                // fans out 2/3 forever after (M6 CI: off-by-one + 8s deadline storms)
+                int liveTarget = wild ? 3 : 2;
+                await WaitUntil(() => server.LiveSubscriptions >= liveTarget, 4000);
 
                 clients[0].Publish($"churn.{r}.a", new byte[32]);
                 expected += wild ? 3 : 2;
@@ -255,7 +259,14 @@ public class RouterTests
                 clients[2].Unsubscribe(s1);
                 if (wild)
                     clients[1].Unsubscribe(s2);
+                // drain the count to a known baseline: stale subs inflate the next round's gate
+                await WaitUntil(() => server.LiveSubscriptions == 0, 4000);
             }
+            // last round's straggler may still be in flight on a starved runner — converge
+            // BEFORE the exactness check; the <= expected invariant already guards duplicates
+            var exactDeadline = Environment.TickCount64 + 15_000;
+            while (Volatile.Read(ref got) < expected && Environment.TickCount64 < exactDeadline)
+                await Task.Delay(5);
             Assert.Equal(expected, Volatile.Read(ref got)); // exact conservation across churn
             await WaitUntil(() => !server.HasMatchingSubscriptions($"churn.{rounds - 1}.a"), 5000);
         }
