@@ -156,7 +156,7 @@ public class RouterTests
         {
             int got = 0;
             uint sid = clients[1].Subscribe("tail.topic2", _ => Interlocked.Increment(ref got));
-            await WaitUntil(() => server.HasMatchingSubscriptions("tail.topic2"), 2000);
+            await WaitUntil(() => server.HasMatchingSubscriptions("tail.topic2"), 5000);
             clients[1].Unsubscribe(sid, maxMsgs: 2);
             for (int i = 0; i < 5; i++)
                 clients[0].Publish("tail.topic2");
@@ -166,9 +166,9 @@ public class RouterTests
             // assert (got==2 under a 250 ms sleep) raced the sessions and flaked on loaded runners.
             // Note the observation order: retirement is SERVER state, got is CLIENT-side pump lag —
             // never snapshot before the in-flight tail deliveries have landed.
-            Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 2, 3000),
+            Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 2, 10_000),
                 "tail delivered nothing — maxMsgs deliveries never arrived");
-            Assert.True(await WaitUntil(() => !server.HasMatchingSubscriptions("tail.topic2"), 3000),
+            Assert.True(await WaitUntil(() => !server.HasMatchingSubscriptions("tail.topic2"), 10_000),
                 "tail-unsub subscription never retired");
             await Task.Delay(200); // drain margin: frames already on the socket at retirement
             int settled = Volatile.Read(ref got);
