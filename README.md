@@ -75,6 +75,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `tools/Bellows.GenGoldens` | regenerates §12 wire vectors | ✅ M1 |
 | `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench/update/stop` — the product binary (fan-out, engines, ops port, SIGTERM drain, self-update, machine lock, **NativeAOT publish**) | ✅ M2–M6, extended M8 |
 | `tools/Bellows.Stress` | hardening harness: `churn` (10 k-conn), `fuzz` (both decoders, seeded), `wire` (socket abuse) | ✅ M6 |
+| `examples/chat` | ~90-line console chat over the raw client — connect/publish/subscribe/rooms/liveness dogfood | ✅ M8 |
 | `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** | ✅ 56/56 |
 | `bench/` | BDN harness + WireBench | ✅ M1 |
 | `docs/BENCHMARKS.md` | M4 bake-off tables (engine matrix, ingest ceilings, gnatsd yardstick, freeze postmortem map) | ✅ M4 |

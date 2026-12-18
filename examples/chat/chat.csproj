@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- examples/chat: a ~100-line console chat over the Bellows raw client (DESIGN.md §7 dogfood).
+       Same code path a production messaging app takes — persistent TCP session, push delivery,
+       liveness via client.Closed. Builds under the repo's AOT/trim-as-errors gate. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Bellows.Examples.Chat</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bellows/Bellows.csproj" />
+    <ProjectReference Include="../../src/Bellows.Client/Bellows.Client.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -16,6 +16,9 @@
     <Project Path="tools/Bellows.GenGoldens/Bellows.GenGoldens.csproj" />
     <Project Path="tools/Bellows.Stress/Bellows.Stress.csproj" />
   </Folder>
+  <Folder Name="/examples/">
+    <Project Path="examples/chat/chat.csproj" />
+  </Folder>
   <Folder Name="/bench/">
     <Project Path="bench/Bellows.Bench/Bellows.Bench.csproj" />
   </Folder>
