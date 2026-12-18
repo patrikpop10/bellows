@@ -15,6 +15,11 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Bellows/Bellows.csproj" />
+    <ProjectReference Include="../../src/Bellows.Messaging/Bellows.Messaging.csproj" />
+    <!-- Message types in this project are [Message]-bound by the generator (same analyzer
+         contract apps get). -->
+    <ProjectReference Include="../../src/Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

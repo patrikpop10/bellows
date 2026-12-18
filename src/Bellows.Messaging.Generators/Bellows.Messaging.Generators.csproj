@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Compile-time binding layer for [Message] types (docs/MESSAGING.md §4). Hosts Roslyn, not
+       the app — the repo-wide AOT/trim gate applies to shipped code, so this project opts out.
+       P0: validation diagnostics only; P1 emits the IMessageShape/IMessageCodec impls + the
+       [ModuleInitializer] registry bootstrap. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>Bellows.Messaging.Generators</RootNamespace>
+    <IsAotCompatible>false</IsAotCompatible>
+    <EnableTrimAnalyzer>false</EnableTrimAnalyzer>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+    <!-- RS2008: analyzer release-tracking is packaging ceremony we don't need in-repo. -->
+    <NoWarn>$(NoWarn);RS2008</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Version pinned with the dotnet SDK that runs CI (11.0.x ships Roslyn 4.12+). -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" PrivateAssets="all" ExcludeAssets="runtime" />
+  </ItemGroup>
+
+</Project>

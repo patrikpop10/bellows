@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Bellows.Messaging: MassTransit-shaped typed bus over Bellows.Client (docs/MESSAGING.md).
+       P0 = attributes + interfaces + fluent builder + no-op bus; the generator emits codecs at
+       P1, wiring lands at P2. Bellows.Client stays untouched (DESIGN B1 dogfood — the bus is
+       just another consumer of the byte API). -->
+  <PropertyGroup>
+    <RootNamespace>Bellows.Messaging</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MemoryPack" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Bellows.Client/Bellows.Client.csproj" />
+    <ProjectReference Include="../Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>

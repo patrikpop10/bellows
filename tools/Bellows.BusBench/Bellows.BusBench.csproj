@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- P3 decision harness (docs/MESSAGING.md §5/§7): raw-client lanes vs the messaging bus on
+       one embedded server — msg/s + allocated bytes/msg decide the client span-copy patch.
+       Console timing, not BDN: the subject is a live socket loop, and we want the delta with
+       the pump, router and GC all real. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>false</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bellows/Bellows.csproj" />
+    <ProjectReference Include="../../src/Bellows.Client/Bellows.Client.csproj" />
+    <ProjectReference Include="../../src/Bellows.Messaging/Bellows.Messaging.csproj" />
+    <ProjectReference Include="../../src/Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <!-- xunit v2's reflection-driven host is not AOT-clean (same split as Bellows.Tests —
+         AOT coverage for the messaging layer lands with the P4 smoke leg). -->
+    <IsAotCompatible>false</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <!-- P1 diagnostics harness: drives MessageGenerator in-proc over synthetic compilations. -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bellows.Messaging/Bellows.Messaging.csproj" />
+    <!-- Double duty (P1): analyzer reference so [Message] test types are bound at compile time
+         (a bogus attribute breaks the build), AND a normal assembly reference so the generator
+         unit tests can drive MessageGenerator directly. -->
+    <ProjectReference Include="../../src/Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="true" />
+  </ItemGroup>
+
+</Project>

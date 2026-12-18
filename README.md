@@ -26,9 +26,22 @@ dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && \
   ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 56/56 incl. epoll engine
 ```
 
-Requires the .NET 11 SDK; NativeAOT on Linux needs clang. Or skip the build entirely —
-release binaries: `gh release download v0.1.0 -R patrikpop10/bellows -p 'bell-*'` (verify with
-`sha256sum -c checksums.txt`; run the extracted `./bell serve`).
+### Installing on a fresh machine (no build)
+
+```bash
+bash scripts/install.sh     # Linux x64/arm64: latest release -> sha256 verify -> ~/.local/bin + PATH entry
+pwsh scripts/install.ps1    # Windows x64: -> %LOCALAPPDATA%\Programs\bell + user PATH
+```
+
+The scripts use `gh` when present, otherwise `curl`/`Invoke-WebRequest` with `GH_TOKEN`
+(repo is private until opened); `--version TAG` / `-Version` pins a release. What a fresh
+machine needs to **run** the binary is nothing beyond the OS: the NativeAOT build links
+only `libc`/`libm` (glibc >= 2.34 floor — checked by `install.sh`, `musl` rejected with a
+pointer) and Windows 10+ ships the required UCRT in-box. No .NET runtime, no clang — those
+only appear on the **build-from-source** path, which needs the .NET 11 SDK and (for AOT legs,
+Linux) clang. Manual asset fetch still works: `gh release download v0.1.0 -R patrikpop10/bellows
+-p 'bell-*'` (verify with `sha256sum -c checksums.txt`; run the extracted `./bell serve`).
+Both scripts are CI-gated on every release tag (release.yml verify-assets runs them as a user would).
 
 ## Client usage (works today, JIT or AOT)
 
@@ -63,6 +76,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `docs/BENCHMARKS.md` | M4 bake-off tables (engine matrix, ingest ceilings, gnatsd yardstick, freeze postmortem map) | ✅ M4 |
 | `docs/OPS.md` | deployment: config, systemd, health/metrics semantics, memory bound, drain/failover | ✅ M5 |
 | `docs/USAGE.md` | client SDK + CLI guide (subscribe/publish/request/reconnect semantics) | ✅ M6 |
+| `docs/MESSAGING.md` | Bellows.Messaging plan: typed bus + `[Message]` source-gen over the raw client (P0–P2 ✅, P3–P4 open) | 🚧 M10 |
 | `docs/MEMORY-MODEL.md` | app-level fence tables: every cross-thread edge, both engines (M6 review) | ✅ M6 |
 
 ## Roadmap (docs/DESIGN.md §7)

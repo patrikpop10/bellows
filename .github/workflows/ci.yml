@@ -18,6 +18,7 @@ jobs:
           dotnet-version: 11.0.x
       - run: dotnet build Bellows.slnx -c Release
       - run: dotnet test tests/Bellows.Tests -c Release --no-build
+      - run: dotnet test tests/Bellows.Messaging.Tests -c Release --no-build
 
   # M6 gate (DESIGN §7): the SIMD ladder must fall back, never fault. Same DOTNET_Enable*
   # masking playbook as Anvil's isa-matrix job.

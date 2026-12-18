@@ -2,12 +2,16 @@
   <Folder Name="/src/">
     <Project Path="src/Bellows/Bellows.csproj" />
     <Project Path="src/Bellows.Client/Bellows.Client.csproj" />
+    <Project Path="src/Bellows.Messaging/Bellows.Messaging.csproj" />
+    <Project Path="src/Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Bellows.Tests/Bellows.Tests.csproj" />
     <Project Path="tests/Bellows.AotSmoke/Bellows.AotSmoke.csproj" />
+    <Project Path="tests/Bellows.Messaging.Tests/Bellows.Messaging.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
+    <Project Path="tools/Bellows.BusBench/Bellows.BusBench.csproj" />
     <Project Path="tools/Bellows.Cli/Bellows.Cli.csproj" />
     <Project Path="tools/Bellows.GenGoldens/Bellows.GenGoldens.csproj" />
     <Project Path="tools/Bellows.Stress/Bellows.Stress.csproj" />
