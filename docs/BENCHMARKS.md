@@ -163,3 +163,16 @@ after the sample) — conservation under connect/sub churn at 4/s.
 **End-of-soak SIGTERM: `server exit after TERM: 0`** (graceful drain under live traffic, full
 exit — the unit-level `Drain_DeliversBacklogThenClosesShutdown` ×2 + the mid-stream 36 ms drain
 check cover ordering and wire reason).
+
+## 9. M6 hardening gates (dev box, final binaries; commands in `tools/Bellows.Stress`)
+
+| gate | result |
+|---|---|
+| fuzz soak, both decoders, seed 20261218 | **80,000,000 iterations PASS** (bwp ok 35.7 M / reject 44.3 M; text ok 78.8 M / reject 1.2 M; 0 violations; RSS flat 42 MB) |
+| wire abuse (random/RST/truncated through real sockets) | PASS — perr closes only, `LiveBlocks` → baseline, no outstanding accumulation |
+| churn 10 k conns × 60 cycles (BCL, `MaxPayload 16 K`) | PASS — `delivered = published × 1250` exact, core conservation TRUE after convergence quiesce, slow=0, native reclaimed |
+| hot-path GC alloc (server `/varz gc_allocated_bytes` ÷ delivered, 1.6 M deliveries) | **reactor 0.45 B/delivery** · BCL 22.1 B/delivery (BCL async socket machinery) |
+| CLI NativeAOT publish | 2.7 MB linux-x64 baseline-ISA binary, 0 analyzer errors |
+| JIT↔AOT interop | AOT-epoll-server↔JIT-client 2.37 M/s exact · JIT-server↔AOT-client 1.41 M/s exact |
+| suite × CI | 133/133 (×5 consecutive this milestone) |
+| 12-h soak | **in flight** at commit time (self-healing driver); results appended to this section when complete |

@@ -10,6 +10,7 @@
   <Folder Name="/tools/">
     <Project Path="tools/Bellows.Cli/Bellows.Cli.csproj" />
     <Project Path="tools/Bellows.GenGoldens/Bellows.GenGoldens.csproj" />
+    <Project Path="tools/Bellows.Stress/Bellows.Stress.csproj" />
   </Folder>
   <Folder Name="/bench/">
     <Project Path="bench/Bellows.Bench/Bellows.Bench.csproj" />

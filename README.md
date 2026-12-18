@@ -9,12 +9,12 @@ protocol with per-connection subject aliasing: once a subject is `REG`'d, publis
 fixed header + payload; routing never parses strings. Zero GC on the hot path, bounded memory by
 construction, single native binary, no runtime install.
 
-**Status:** M5 ✅ — the ops surface: `/varz` + `/healthz` (hand-rolled, zero-reflection), B15
-latency histograms, graceful drain (SIGTERM → backlog → `CLOSE(Shutdown)`), client auto-reconnect
-with full subscription replay, env/flag config, systemd docs. Everything measured on both
-engines (M4 bake-off in `docs/BENCHMARKS.md`: best cell 3.85 M deliveries/s exact). 133 tests,
-56/56 AOT smoke. Next: M6 hardening (12-h soak, fuzz soak, 10 k-conn churn, reactor memory-model
-review) — DESIGN.md §7.
+**Status:** M6 🚧 (hardening, gates mostly green) — 80 M-iteration fuzz soak PASS, 10 k-connection
+churn PASS with exact fan-out math, wire-abuse PASS, CLI publishes NativeAOT (2.7 MB) with
+JIT↔AOT interop green, reactor hot path measured at 0.45 B/delivery, `docs/MEMORY-MODEL.md` +
+`docs/USAGE.md` landed, CI matrix extended (ISA-masked legs, arm64, stress, interop). Only the
+12-h soak is still running. 133 tests. Previous: M5 ops surface, M4 bake-off (BCL default, epoll
+opt-in, 3.85 M/s best cell, `docs/BENCHMARKS.md`); roadmap M7-M9 (releases, portability, clustering).
 
 ## Quick start
 
@@ -53,11 +53,14 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `src/Bellows/Runtime` | `Server`, `Conn` (rings + writer claim-wake), `MsgBufPool` (native refcounted buffers), `OpsServer` (`/varz`/`/healthz`), `FixedHistogram` (B15) | ✅ M2–M5 |
 | `src/Bellows/Protocol/FrameParser` | NATS text parser — reference/bridge seed (DESIGN §15) | archived M0 |
 | `tools/Bellows.GenGoldens` | regenerates §12 wire vectors | ✅ M1 |
-| `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench` (fan-out, engines, ops port, SIGTERM drain) | ✅ M2–M5 |
+| `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench` — the product binary (fan-out, engines, ops port, SIGTERM drain, **NativeAOT publish**) | ✅ M2–M6 |
+| `tools/Bellows.Stress` | hardening harness: `churn` (10 k-conn), `fuzz` (both decoders, seeded), `wire` (socket abuse) | ✅ M6 |
 | `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** | ✅ 56/56 |
 | `bench/` | BDN harness + WireBench | ✅ M1 |
 | `docs/BENCHMARKS.md` | M4 bake-off tables (engine matrix, ingest ceilings, gnatsd yardstick, freeze postmortem map) | ✅ M4 |
 | `docs/OPS.md` | deployment: config, systemd, health/metrics semantics, memory bound, drain/failover | ✅ M5 |
+| `docs/USAGE.md` | client SDK + CLI guide (subscribe/publish/request/reconnect semantics) | ✅ M6 |
+| `docs/MEMORY-MODEL.md` | app-level fence tables: every cross-thread edge, both engines (M6 review) | ✅ M6 |
 
 ## Roadmap (docs/DESIGN.md §7)
 
@@ -69,7 +72,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | ~~M3~~ ✅ | Router core: COW registry, wildcard trie, queue groups, `MsgBuf` fan-out — 1.56 M deliveries/s achieved |
 | ~~M4~~ ✅ | Backpressure locked; BCL-vs-epoll bake-off + gnatsd yardstick — B16 ADR: BCL default, reactor opt-in (best cell 3.85 M/s exact) |
 | ~~M5~~ ✅ | Ops: `/varz`+`/healthz`, latency histograms, graceful drain, client auto-reconnect, systemd docs — 12-h soak scheduled as M6 entry |
-| M6 | Hardening: fuzz soak, 10 k-conn churn, reactor weak-memory review, 1.0-rc |
+| M6 🚧 | Hardening: fuzz soak (80 M ✅), 10 k-conn churn ✅, wire abuse ✅, memory-model review ✅, JIT↔AOT interop ✅ — 12-h soak in flight |
 | M7 | Release engineering: GitHub Releases (AOT binaries per platform, checksums, version-in-binary, CI runs its own artifacts) |
 | M8 | Portability: AOT across machines — ISA baselines (x86-64 v1/v2/v3, arm64), masked-fallback proofs, `docs/PORTABILITY.md` |
 | M9 | Clustering: NATS-style route mesh — `CAP_ROUTE`, subscription announcements, origin-slot loop filter, route heartbeat PING/PONG + reconnect-and-re-announce (M5 replay state machine, server-grade), mesh-wide queue groups |

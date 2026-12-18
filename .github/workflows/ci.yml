@@ -19,15 +19,119 @@ jobs:
       - run: dotnet build Bellows.slnx -c Release
       - run: dotnet test tests/Bellows.Tests -c Release --no-build
 
-  # M0 gate: the parser path must publish AND RUN under Native AOT (mirrors Anvil's AotSmoke).
+  # M6 gate (DESIGN §7): the SIMD ladder must fall back, never fault. Same DOTNET_Enable*
+  # masking playbook as Anvil's isa-matrix job.
+  isa-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        isa:
+          - name: no-avx512
+            vars: |
+              DOTNET_EnableAvx512F=0
+              DOTNET_EnableAvx512BW=0
+              DOTNET_EnableAvx512VL=0
+          - name: no-avx2
+            vars: |
+              DOTNET_EnableAvx2=0
+          - name: no-avx
+            vars: |
+              DOTNET_EnableAvx=0
+              DOTNET_EnableAvx2=0
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - run: dotnet build Bellows.slnx -c Release
+      - name: Test (${{ matrix.isa.name }})
+        env:
+          MASK: ${{ matrix.isa.vars }}
+        shell: bash
+        run: |
+          echo "$MASK" > /tmp/isa.env
+          set -a; source /tmp/isa.env; set +a
+          dotnet test tests/Bellows.Tests -c Release --no-build
+      - name: Codec fuzz under mask (${{ matrix.isa.name }})
+        shell: bash
+        run: |
+          set -a; source /tmp/isa.env; set +a
+          dotnet run --project tools/Bellows.Stress -c Release --no-build -- fuzz --iterations 2000000 --seed ${{ matrix.os == 'ubuntu-24.04' && 61 || 62 }}
+
+  # M6: real NativeAOT legs per platform. The smoke binary exercises goldens, live loopback
+  # server+client, router fan-out, pool canary, and (on Linux) the epoll engine.
   aot-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+            install: sudo apt-get update && sudo apt-get install -y clang
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            install: sudo apt-get update && sudo apt-get install -y clang
+          - os: windows-2022
+            rid: win-x64
+            install: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Toolchain
+        if: matrix.install != ''
+        run: ${{ matrix.install }}
+      - name: Publish AOT smoke
+        run: dotnet publish tests/Bellows.AotSmoke -c Release -r ${{ matrix.rid }}
+      - name: Run smoke
+        run: ./tests/Bellows.AotSmoke/bin/Release/net11.0/${{ matrix.rid }}/publish/Bellows.AotSmoke${{ matrix.os == 'windows-2022' && '.exe' || '' }}
+
+  # M6 gate: JIT<->AOT interop — the CLI publishes AOT, then AOT server <-> JIT client and
+  # JIT server <-> AOT client round-trips (B2: conformance is self-referential, so we over-
+  # engineer it; this job is the protocol meeting across compilation modes).
+  jit-aot-interop:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
-      - name: Install clang (NativeAOT toolchain)
-        run: sudo apt-get update && sudo apt-get install -y clang
-      - run: dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64
-      - run: ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Publish AOT CLI
+        run: dotnet publish tools/Bellows.Cli -c Release -r linux-x64
+      - name: AOT server <-> JIT client
+        run: |
+          AOT=./tools/Bellows.Cli/bin/Release/net11.0/linux-x64/publish/Bellows.Cli
+          $AOT serve --port 14242 --ops-port -1 & SPID=$!
+          sleep 1
+          dotnet run --project tools/Bellows.Cli -c Release --no-build -- ping --url 127.0.0.1:14242
+          dotnet run --project tools/Bellows.Cli -c Release --no-build -- bench --url 127.0.0.1:14242 --subject io.1 --msgs 20000 --size 256 --sub-conns 4 --pub-conns 4
+          kill -TERM $SPID; wait $SPID
+      - name: JIT server <-> AOT client
+        run: |
+          AOT=./tools/Bellows.Cli/bin/Release/net11.0/linux-x64/publish/Bellows.Cli
+          dotnet run --project tools/Bellows.Cli -c Release --no-build -- serve --port 14243 --ops-port -1 & SPID=$!
+          sleep 2
+          $AOT ping --url 127.0.0.1:14243
+          $AOT bench --url 127.0.0.1:14243 --subject io.2 --msgs 20000 --size 256 --sub-conns 4 --pub-conns 4
+          kill -TERM $SPID
+          pkill -x Bellows.Cli || true
+
+  # M6 stress: bounded at CI sizes (full 10k churn + 80M fuzz run on the dev box; here the
+  # faster legs keep the gate executable per-PR).
+  stress:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - run: dotnet build Bellows.slnx -c Release
+      - name: wire fuzz (real socket garbage)
+        run: dotnet run --project tools/Bellows.Stress -c Release --no-build -- wire --rounds 3000 --seed 9
+      - name: churn 2k x 8
+        run: dotnet run --project tools/Bellows.Stress -c Release --no-build -- churn --conns 2000 --cycles 8

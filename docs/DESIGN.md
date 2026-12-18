@@ -222,7 +222,7 @@ addendum for the reactor lands before merge, toolkit-style.)
 | **M3 — Router core** ✅ | `InternTable` (arena + SwissTable, tokens pre-interned per alias), COW `RoutingSnapshot` (exact `FlatMap` + wildcard trie + stable queue-group objects), cross-conn `MsgBuf` fan-out via per-target rings, tail-unsub, DUPLICATE/MAX closes, `HasMatchingSubscriptions` probe, writer burst coalescing | ✅ **1.46 M deliveries/s** (256 B loopback, ×4 fan-out, 8 publishers, conservation exact, p50 2.2 ms); 117 unit incl. churn/trie/queue/slow-consumer-policy suites; AotSmoke 52/52 incl. live router (§19) |
 | **M4 — Backpressure + I/O decision** ✅ | slow-consumer policy locked (B10, both engines); epoll reactor engine (Native bindings, SO_REUSEPORT workers, writev gather, eventfd wakes, optional pinning); cross-engine `IDeliveryTarget` seam; client `PublishBatched/Flush` + `SubscribeRaw` lanes; engine-parameterized suite; bake-off vs BCL and gnatsd | ADR recorded §20: **BCL stays default, reactor ships opt-in** (+25–30 % at pipeline depth, Linux-only, ≤1 KiB within 1.2× of gnatsd, 2.4× behind at 256 B fan-out — §8's ≥5 M aggregate gate **missed**, best cell 3.85 M/s exact, full tables `docs/BENCHMARKS.md`); 126 unit incl. 9 reactor cells; AotSmoke 56/56 (§20) |
 | **M5 — Ops surface** ✅ | `/varz`+`/healthz` mini-HTTP (no framework, hand-rolled static JSON), B15 fixed-bucket latency histograms on both engines, graceful drain (SIGTERM → stop accept → backlog → `CLOSE(Shutdown)` → FIN, both engines), client `AutoReconnect` with full subscription replay (sids stable, queues preserved), flag>env>default config, `docs/OPS.md` (systemd unit, memory formula, slow-consumer loop) | ADR §21: ops port ships DISABLED by default (data-plane isolation beats convenience; healthz has no in-band equivalent). Gate: 8-min churn soak clean (RSS plateau, zero outstanding, p99 stable) + SIGTERM drain live-check ✅; **the §7 12-h soak is scheduled as the M6 entry run, not waived** |
-| **M6 — Hardening & 1.0-rc** | fuzz soak (both codecs), 10 k-connection churn stress, weak-memory review of reactor/claim-bit protocol, bench report committed, README/USAGE for server+client+CLI | full CI matrix (ISA-masked codec paths included), AOT publish, hot path 0 B/msg, JIT↔AOT interop green |
+| **M6 — Hardening & 1.0-rc** 🚧 | fuzz soak harness + wire-abuse fuzzer (`tools/Bellows.Stress`: `fuzz` 80 M iters both decoders PASS, `wire` garbage-over-sockets PASS, `churn` 10 k-conn PASS w/ exact conservation); `docs/MEMORY-MODEL.md` (every cross-thread edge fence-tabled); CLI publishes NativeAOT (2.7 MB, baseline ISA) + JIT↔AOT interop green; CI matrix: ISA-masked legs (no-AVX-512/2/AVX) + linux-arm64 AOT leg + stress jobs; hot-path gate measured: reactor **0.45 B/delivery** (floor noise), BCL 22 B/delivery (async socket machinery — documented, not hidden); `docs/USAGE.md` | suite 133/133; fuzz/churn/wire gates PASS locally; **12-h soak in flight (self-healing driver, ETA 2026-12-19 02:07) — closes when it lands**; remote ISA/arm64 CI legs execute with first push |
 | **M7 — Release engineering** | GitHub Releases pipeline: tag push → publish NativeAOT artifacts (`bell-<os>-<arch>.tar.gz` per platform: linux-x64, linux-arm64, win-x64) + SHA-256 `checksums.txt` + generated CHANGELOG from commit log; version stamped from git tag into binary (`bell --version` → tag + commit); CI downloads each published asset and runs it (`bell serve` → `bell ping` → clean SIGTERM drain) | a `vX.Y.Z` tag yields a release whose assets all self-verify in CI; `bell --version` matches the tag; checksums published and verified; no manual steps |
 | **M8 — Portability across machines (AOT matrix)** | the §9 ISA story turned into per-machine evidence: x86-64 builds at v1/v2/v3 instruction-set baselines + linux-arm64; ISA-masked runs (Simu/BIOS-style `Anvil.Interop` mask overrides, mirroring Anvil §11.2 playbook) prove the SIMD ladder falls back instead of faulting; real-hardware spot checks — at least one no-AVX2 x86 box (or VM) and one ARM64 (cloud runner / Pi / qemu-aarch64-user as last resort, labeled honestly); results + reproductions in `docs/PORTABILITY.md` | every matrix cell: `bell serve` starts, AotSmoke passes, live loopback handshake+fan-out+drain clean; zero SIGILL/SIGSEGV on masked runs; PORTABILITY.md lists CPU features per cell, glibc floor, known-untested gaps |
 | **M9 — Clustering (route mesh)** | the §11 hooks made real, NATS-core-style: BWP `CAP_ROUTE` + a route session (`Runtime/Route`): servers dial a static mesh (`--routes host:port,…`); routes carry no client state machine — a WELCOME'd peer announcing its local subscription set (`RSUB`/`RUNSUB` additive OPTIONAL kinds, §10 versioning) so fan-out is cross-mesh-aware without forwarding blind; per-route interest tables built from announcements; **loop detection via the reserved `MessageRef.origin` slot** (originating route id — a message never re-enters its origin); **heartbeat pattern**: every route runs interval PING/PONG with `pingMax` misses (same HELLO-advertised fields as clients) — a missed route is torn, re-dialed with backoff, and **fully re-announced on reconnect: exactly the M5 client reconnect/replay state machine promoted to server↔server**; queue-group membership spans the mesh (remote members join the round-robin; §13 χ² balance applies cluster-wide); one account per mesh, at-most-once preserved end-to-end | 3-node local cluster: cross-node conservation exact for pub/sub; new sub visible mesh-wide < 100 ms; kill -9 one node mid-traffic → surviving clients (M5 reconnect) resume flow, loss ≤ in-flight window, no dupes; route flap 100× (restart one node in a loop) → zero `LiveBlocks` drift, announcements converge after every flap; queue delivery balanced across nodes (χ²); `/varz` exposes route table + per-route heartbeat age |
@@ -722,3 +722,56 @@ Findings & deliberate deviations:
   warm chunks, `pool_outstanding` 0 at every 10 s poll, live-block oscillation 298–328 no trend,
   p99 bucket stable, zero slow/protocol closes) + live SIGTERM drain. **The 12-h run is M6's
   entry task, recorded as scheduled, not waived.**
+
+---
+
+## 22. M6 outcome notes (hardening, measured on this machine — soak ETA closes the row)
+
+Shipped: `tools/Bellows.Stress` (churn / fuzz / wire — seeded, CI-sized flags), `docs/MEMORY-
+MODEL.md`, `docs/USAGE.md`, CLI NativeAOT publish, expanded CI matrix (isa-masked test+codec-
+fuzz legs, linux-x86-64/arm64/win-x64 AOT smoke legs, JIT↔AOT interop job with real bench cells,
+stress jobs). Ops additions: `/varz` gains `rss_bytes` + `gc_allocated_bytes` (the 0 B/msg gate
+is now measurable FROM the server, no profiler needed).
+
+Measured results:
+
+- **10 k-conn churn (BCL engine, MaxPayload 16 K, ring 256, 60 cycles × 1 k replacements):**
+  ramp 2.7 s; `delivered = 205,900,061 = published × 1250` EXACT fan-out math at scale; core-set
+  conservation TRUE (after quiescence — see finding 2); `slow=0 perr=0`; native blocks fully
+  reclaimed at teardown (end 3 < post-start baseline 278); RSS 1.6 GB @ 10 k live, 2.4 GB transient
+  during churn (managed pump/socket lag), back to 1.6 GB after close + GC.
+- **80 M-iteration fuzz (both decoders, seed 20261218):** PASS, zero violations, flat 42 MB RSS.
+- **Wire abuse (500+ CI 3000 rounds garbage/RST/truncation through the real socket path):**
+  PASS — every round closed by the server with a mapped CLOSE reason, `LiveBlocks` returned to
+  baseline, `pool.Outstanding` never accumulated.
+- **Hot-path allocation (server `gc_allocated_bytes` delta ÷ deliveries, 1.6 M-delivery bench):**
+  epoll reactor **0.45 B/delivery** (handshake/control noise floor — hot path allocates nothing,
+  the B13 claim holds); BCL **22.1 B/delivery** — sourced to the async socket machinery
+  (SendAsync/continuation wrappers amortized per burst), not Bellows code. §8's 0 B/msg gate:
+  HOLDS for the native engine; the BCL number is published, not hidden.
+- **CLI NativeAOT:** publishes 2.7 MB baseline-ISA binary (no IlcAnalyzer hits after M5's
+  cleanup); JIT↔AOT interop both directions PASS with exact conservation (AOT-epoll server ↔
+  JIT client: 2.37 M/s; JIT server ↔ AOT client: 1.41 M/s).
+
+Findings & deviations:
+
+- **Writer staging buffers are rented per burst, not owned per conn** (M6 change): the M2-era
+  256 KiB per-conn `_wbuf` + 64 KiB `_readBuf` meant ~3.2 GB of managed buffers at 10 k conns —
+  "bounded and predictable" technically, but absurd. ArrayPool rental bounds staging by
+  CONCURRENCY (≈ cores) instead; the 10 k-churn gate is what forced this. OPS §4's formula
+  updated in spirit: per-conn now ~rx ring + delivery ring + sockets.
+- **Conservation harnesses must quiesce by CONVERGENCE:** at 10 k conns the kernel + pump backlog
+  is seconds deep (ring 256 + socket ~208 KB per conn); a fixed 1 s sleep produced a uniform
+  12.7 % "loss" that was in-flight tail, not drops. The stress tool now waits for stable counters
+  (± 8, 60 s cap) before asserting — same lesson as §20's pacing meter, one layer higher.
+- **Native-block baselines must be taken AFTER server start:** the intern arena is immortal by
+  design (§5), so `LiveBlocks` before/around server lifetime differs by construction (3 blocks).
+  The stress gate measures base post-start; teardown compares against it.
+- **`pkill -x Bellows.Cli` kills the dev's OWN soak** — the exact-match flag fixed finding #10's
+  self-match problem and created a new one: one shared process name across concurrent test
+  sessions. Multi-run discipline from M6 onward: kill by PID discovered via bracketed
+  `pgrep -f 'serve --port <n>'` (pattern excludes itself), never by image name, when other
+  runs share the box.
+- MEMORY-MODEL.md §8 records the honest open items: ARM64 execution pending M8's matrix, the
+  settle-delay sweeper is a wall-clock heuristic (formal epoch reclamation if non-x86 ships),
+  and `Native.LastErr` thread-locality is audit-proven but unasserted.

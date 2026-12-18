@@ -50,10 +50,9 @@ internal sealed class Conn : IDeliveryTarget
     private readonly HashSet<uint> _sids = [];                        // active sids (reader-only)
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly byte[] _readBuf = new byte[64 * 1024];
+    private readonly byte[] _readBuf = new byte[8 * 1024];   // per-conn but small: the rx ByteRing is the real buffer (M6: 10k-conn sizing)
     private byte[] _ctrlBuf = new byte[1024];
-    private byte[] _partial = new byte[8192];                         // defrag scratch (partial frames only)
-    private byte[] _wbuf = new byte[256 * 1024];                       // coalescing send staging
+    private byte[] _partial = [];                            // defrag scratch: grown on demand, rare path
     private TaskCompletionSource? _wake;                              // writer park slot (B11)
     private int _closed;                                              // 0 live, 1 closing
     private int _ringDead;
@@ -482,33 +481,12 @@ internal sealed class Conn : IDeliveryTarget
             while (true)
             {
                 Interlocked.Increment(ref WriterLaps);
-                int used = 0, taken = 0;
-                while (taken < 512 && DequeueDelivery(out long ptr))
-                {
-                    int len = MsgBuf.GetLength(ptr);
-                    if (used + len > _wbuf.Length)
-                    {
-                        if (taken > 0)
-                        {
-                            await SendBatchAsync(used);
-                            used = 0;
-                            taken = 0;
-                        }
-                        if (len > _wbuf.Length)
-                            Array.Resize(ref _wbuf, len); // single oversized frame: grow, never drop
-                    }
-                    MsgBuf.AsWrittenSpan(ptr).CopyTo(_wbuf.AsSpan(used)); // copied → safe to release
-                    used += len;
-                    taken++;
-                    _pool.Release(ptr);
-                    Interlocked.Add(ref _pendingBytes, -len);
-                    Interlocked.Add(ref _server.Stats.BytesOut, len);
-                }
-                if (used > 0)
-                {
-                    await SendBatchAsync(used); // coalesced burst
-                    continue;
-                }
+                // M6 10k-conn sizing: the coalescing buffer is RENTED PER BURST, not owned per
+                // conn — peak staging is bounded by concurrent writers (~cores), not connection
+                // count. A per-conn 256 KiB _wbuf made 10k idle conns cost 2.5 GiB heap.
+                int produced = await DrainBurstAsync();
+                if (produced != 0)
+                    continue; // burst shipped (DrainBurstAsync sends mid-burst too)
 
                 // park protocol (B11): publish intent THEN recheck. The store MUST be a full
                 // fence (lock xchg): on x86 a plain volatile store followed by the ring load is
@@ -553,12 +531,59 @@ internal sealed class Conn : IDeliveryTarget
             _pool.Release(leftover);
     }
 
-    private async Task SendBatchAsync(int used)
+    /// <summary>Drain ≤512 frames into a POOLED burst buffer, shipping mid-burst on overflow.
+    /// Rents lazily (empty ring = zero pool traffic) and always returns. Oversized single frames
+    /// re-rent exactly once — "grow, never drop" semantics preserved from M3.</summary>
+    private async Task<int> DrainBurstAsync()
+    {
+        byte[]? buf = null;
+        int used = 0, taken = 0, total = 0;
+        try
+        {
+            while (taken < 512 && DequeueDelivery(out long ptr))
+            {
+                int len = MsgBuf.GetLength(ptr);
+                if (buf is null)
+                    buf = ArrayPool<byte>.Shared.Rent(Math.Max(256 * 1024, len));
+                else if (used + len > buf.Length)
+                {
+                    await SendBatchAsync(buf, used);
+                    total += used;
+                    used = 0;
+                    taken = 0;
+                    if (len > buf.Length)
+                    {
+                        ArrayPool<byte>.Shared.Return(buf);
+                        buf = ArrayPool<byte>.Shared.Rent(len);
+                    }
+                }
+                MsgBuf.AsWrittenSpan(ptr).CopyTo(buf.AsSpan(used)); // copied → safe to release
+                used += len;
+                taken++;
+                _pool.Release(ptr);
+                Interlocked.Add(ref _pendingBytes, -len);
+                Interlocked.Add(ref _server.Stats.BytesOut, len);
+            }
+            if (used > 0)
+            {
+                await SendBatchAsync(buf!, used);
+                total += used;
+            }
+        }
+        finally
+        {
+            if (buf is not null)
+                ArrayPool<byte>.Shared.Return(buf);
+        }
+        return total;
+    }
+
+    private async Task SendBatchAsync(byte[] buf, int used)
     {
         await _sendLock.WaitAsync();
         try
         {
-            await _io.SendAsync(_wbuf.AsMemory(0, used));
+            await _io.SendAsync(buf.AsMemory(0, used));
         }
         finally
         {

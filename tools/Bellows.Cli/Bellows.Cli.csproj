@@ -3,6 +3,10 @@
     <OutputType>Exe</OutputType>
     <IsPackable>false</IsPackable>
     <RootNamespace>Bellows.Cli</RootNamespace>
+    <!-- M6: the CLI IS the product binary (serve/bench/sub/pub) — it must publish AOT clean.
+         Baseline ISA on purpose (portability floor, M8); AotSmoke carries the v3 build. -->
+    <PublishAot>true</PublishAot>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Bellows/Bellows.csproj" />

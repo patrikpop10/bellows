@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -148,6 +149,8 @@ internal sealed class OpsServer : IAsyncDisposable
         Jv("pool_outstanding", _server.Pool.Outstanding.ToString());
         Jv("pool_chunk_bytes", _server.Pool.ChunkBytes.ToString());
         Jv("native_live_blocks", NativeBlock.LiveBlocks.ToString());
+        Jv("gc_allocated_bytes", System.GC.GetTotalAllocatedBytes(precise: true).ToString());
+        Jv("rss_bytes", RssBytes().ToString());
         sb.Append("\"enqueue_latency_us\":").Append(_server.HistEnqueue.ToJson()).Append(',');
         sb.Append("\"delivery_window\":").Append(_server.Config.MaxPendingMsgs.ToString()).Append(',');
         sb.Append("\"max_pending_bytes\":").Append(_server.Config.MaxPendingBytes.ToString());
@@ -172,6 +175,30 @@ internal sealed class OpsServer : IAsyncDisposable
             sb.Append(c);
         }
         return sb.ToString();
+    }
+
+    /// <summary>Self RSS from /proc (Linux; -1 elsewhere) — the soak gate metric lives in /varz
+    /// so monitors need no shell access to the process table.</summary>
+    private static long RssBytes()
+    {
+        try
+        {
+            foreach (string line in File.ReadLines("/proc/self/status"))
+                if (line.StartsWith("VmRSS:", StringComparison.Ordinal))
+                {
+                    string rest = line[6..].Trim();
+                    int sp = rest.IndexOf(' ');
+                    long kb = long.Parse(sp < 0 ? rest : rest[..sp]);
+                    return kb * 1024;
+                }
+        }
+        catch (IOException)
+        {
+        }
+        catch (FormatException)
+        {
+        }
+        return -1;
     }
 
     public async ValueTask DisposeAsync()

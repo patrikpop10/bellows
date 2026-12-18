@@ -1,0 +1,124 @@
+# Bellows — Usage (client SDK · CLI · server)
+
+## 1. Client SDK (`Bellows.Client`)
+
+Add the project reference (or build against the sources; the SDK is AOT/trim-clean by CI gate).
+
+```csharp
+using Bellows.Client;
+using System.Net;
+
+var opts = new ClientOptions
+{
+    Token = "s3cret",                        // or User/Password
+    AutoReconnect = true,                    // survives server restarts / drains (M5)
+    OnReconnected = () => Console.WriteLine("re-established, subs replayed"),
+};
+await using var client = await BellowsClient.ConnectAsync(new IPEndPoint(IPAddress.Loopback, 4222), opts);
+```
+
+### Subscribe
+
+```csharp
+uint sid = client.Subscribe("orders.created", msg =>
+{
+    Console.WriteLine($"{msg.Subject} [{msg.Payload.Length}B] reply={msg.ReplyTo}");
+});
+client.Subscribe("orders.*", ...)      // '*' = one token; wildcards are wire-level
+client.Subscribe("orders.>", ...)      // '>' = trailing match
+client.Subscribe("work", h, queue: "workers");   // queue group: one member per message, balanced
+client.Unsubscribe(sid);                          // or Unsubscribe(sid, maxMsgs: 100) for a tail
+```
+
+Handler runs on the client's pump task — keep it short or hop threads yourself. Handlers that
+throw never kill the pump.
+
+**Zero-alloc lane** (for hot consumers, exactly what `bell bench` uses):
+
+```csharp
+client.OnRawDelivery = payloadSpan => { /* valid only during the call — copy if kept */ };
+client.SubscribeRaw("metrics.*");
+```
+
+Raw deliveries skip `BellowsMessage` allocation and payload copies entirely.
+
+### Publish
+
+```csharp
+client.Publish("orders.created", "order-42"u8);                   // immediate: hits the socket before return
+client.Publish("events", data, replyTo: "_INBOX.me");            // request/reply: reply subject is just a subject
+
+// throughput loops — batched lane:
+for (...) client.PublishBatched("metrics.cpu", sample);
+client.Flush();   // one syscall per batch; Flush also happens automatically when a control frame goes out
+```
+
+Ordering contract: frames leave in call order; `Flush()` (or any control frame) ships everything
+staged before it. `Publish` (immediate) never waits on the batch buffer.
+
+### Request/reply
+
+```csharp
+var reply = await client.RequestAsync("billing.charge", "amount=9"u8);  // inbox sub + timeout built in
+```
+
+At-most-once like everything else: timeout means "no answer seen", not "not processed".
+
+### Failure semantics
+
+- Publishes while disconnected **throw** `ConnectionClosedException` (with `AutoReconnect`,
+  they throw during the reconnect window and succeed after replay — nothing is silently queued).
+- Slow-consumer closes affect the *subscriber's server-side conn*: your handler stops receiving
+  and the next client operation reports the close reason; with `AutoReconnect` the subscriptions
+  come back automatically. Size consumers so you stay inside `MaxPendingBytes`/`MaxPendingMsgs`.
+
+## 2. CLI (`bell`)
+
+```bash
+bell serve  [--port 4222] [--token T] [--id NAME] [--max-payload N]
+            [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N]
+bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]
+bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port]
+bell req    SUBJECT [MESSAGE] [--url host:port]
+bell ping   [--url host:port]
+bell bench  [--msgs N] [--size N] [--embedded] [--url host:port]
+            [--engine bcl|epoll] [--workers N] [--pin]
+            [--pub-conns N] [--sub-conns N] [--sub-conns 0 = ingest-only]
+            [--subject S] [--window N]
+```
+
+Notes:
+- Every `serve` flag has a `BELLOWS_*` env fallback (see `docs/OPS.md` §1).
+- SIGINT/SIGTERM → graceful drain: backlog delivered, `CLOSE(Shutdown)`, exit 0.
+- `--embedded` co-hosts the server (self-test mode; expect lower absolute numbers than
+  out-of-process — clients share cores with workers).
+- Bench conservation: every subscriber must receive every message exactly once (`--sub-conns 1`
+  runs same-connection echo; 0 = ingest-only with no conservation).
+- `--window` must stay below the server's `MaxPendingMsgs` (default 4096) or the slow-consumer
+  policy will correctly fire (DESIGN §20, freeze layer 4).
+
+## 3. Operations
+
+Health `/healthz`, metrics `/varz`, systemd, memory bounds, slow-consumer tuning loop:
+**`docs/OPS.md`**. Protocol spec: `docs/PROTOCOL.md`. Benchmarks: `docs/BENCHMARKS.md`.
+Threading/fence rules for contributors: **`docs/MEMORY-MODEL.md`**.
+
+## 4. Embedding the server (tests, exotic hosts)
+
+```csharp
+using Bellows.Runtime;
+var server = new Server(new ServerConfig
+{
+    ServerId = "app-embedded",
+    Engine = ServerEngine.EpollReactor,   // or BclAsync (default, cross-platform)
+    OpsPort = 0,                          // ephemeral /varz+/healthz; -1 = off
+    MaxPayload = 16 * 1024,               // per-conn ring sizing driver (OPS.md §4 formula)
+    MaxPendingMsgs = 4_096,
+});
+await server.StartAsync(new IPEndPoint(IPAddress.Loopback, 0));
+// ... server.Port / server.OpsHttpPort now bound ...
+await server.DrainAsync(TimeSpan.FromSeconds(5));   // graceful; StopAsync() for hard stop
+```
+
+Everything message-shaped is native memory (`MsgBufPool`): `server.Pool.Outstanding` returns to
+0 under quiescence — the built-in leak canary (`LeakCanary_*` tests + stress harness gate it).
