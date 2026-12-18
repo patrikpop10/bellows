@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using Bellows.Client;
@@ -37,22 +38,33 @@ var opts = ParseFlags(args[1..]);
 
 switch (cmd)
 {
+    // Operator ergonomics: an unreachable broker is a one-line diagnosis, not an abort dump.
     case "serve":
-        return await ServeAsync(opts);
+        try { return await ServeAsync(opts); }
+        catch (Exception e) when (e is SocketException or InvalidOperationException)
+        { Console.Error.WriteLine($"bell serve: cannot bind/listen — {e.Message}"); return 2; }
     case "sub":
-        return await SubAsync(opts);
     case "pub":
-        return await PubAsync(opts);
     case "req":
-        return await ReqAsync(opts);
     case "ping":
-        return await PingAsync(opts);
     case "bench":
-        return await BenchAsync(opts);
+        try { return await RunClientCmd(cmd, opts); }
+        catch (Exception e) when (e is SocketException or OperationCanceledException or ConnectionClosedException)
+        { Console.Error.WriteLine($"bell {cmd}: cannot reach broker — {e.Message}"); return 2; }
     default:
         PrintUsage();
         return 2;
 }
+
+async Task<int> RunClientCmd(string c, Dictionary<string, string?> o) => c switch
+{
+    "sub" => await SubAsync(o),
+    "pub" => await PubAsync(o),
+    "req" => await ReqAsync(o),
+    "ping" => await PingAsync(o),
+    "bench" => await BenchAsync(o),
+    _ => throw new UnreachableException(),
+};
 
 void PrintUsage()
 {

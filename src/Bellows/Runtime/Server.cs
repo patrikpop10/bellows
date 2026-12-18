@@ -51,7 +51,7 @@ public sealed class Server : IAsyncDisposable
 {
     private readonly CancellationTokenSource _cts = new();
     private readonly List<Conn> _conns = [];
-    private readonly object _connsLock = new();
+    private readonly Lock _connsLock = new();
     private readonly bool _ownsPool;
     private Socket? _listener;
     private Task? _acceptLoop;
