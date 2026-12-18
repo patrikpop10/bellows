@@ -90,6 +90,8 @@ bell bench  [--msgs N] [--size N] [--embedded] [--url host:port]
 Notes:
 - Every `serve` flag has a `BELLOWS_*` env fallback (see `docs/OPS.md` §1).
 - SIGINT/SIGTERM → graceful drain: backlog delivered, `CLOSE(Shutdown)`, exit 0.
+- `bell sub` fails fast: when the connection dies (drain, crash, network loss) it prints
+  `connection lost: <reason>` and exits nonzero — watchers/CI steps never hang on a dead broker.
 - `--embedded` co-hosts the server (self-test mode; expect lower absolute numbers than
   out-of-process — clients share cores with workers).
 - Bench conservation: every subscriber must receive every message exactly once (`--sub-conns 1`

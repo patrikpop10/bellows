@@ -47,6 +47,15 @@ public sealed class BellowsClient : IAsyncDisposable
     private int _disposeGuard;
     private string? _closeDetail;
     private Task? _pump;
+    // Close observation (bell sub, hosting watchers): completes with the reason when the session
+    // ends — server CLOSE/EOF/fault/dispose. Result carries the exception (not a faulted Task:
+    // waiting observers must never surface unobserved-exception noise).
+    private readonly TaskCompletionSource<Exception?> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes with the close reason (null = clean peer FIN with no detail) when this
+    /// session ends. Consumers that must not hang on a dead broker await this alongside their
+    /// work (bell sub since the M8 guard; exit semantics belong to the caller).</summary>
+    public Task<Exception?> Closed => _closed.Task;
 
     public ServerInfo? Server { get; private set; }
 
@@ -350,6 +359,7 @@ public sealed class BellowsClient : IAsyncDisposable
         {
         }
         _state = 2;
+        _closed.TrySetResult(new ConnectionClosedException(_closeDetail ?? "disposed")); // pump-less paths (connect-failure dispose); real reason wins the race to TrySetResult
         _lifetime.Dispose();
     }
 
@@ -633,6 +643,7 @@ public sealed class BellowsClient : IAsyncDisposable
     private void Fault(Exception e)
     {
         Volatile.Write(ref _state, 1); // publishes after a dead pump fail fast instead of vanishing
+        _closed.TrySetResult(e); // observers waiting on Closed (sub liveness) — reason is the payload, never a faulted Task
         _welcomeTcs.TrySetException(e);
         TaskCompletionSource<bool>[] pending;
         lock (_lock)

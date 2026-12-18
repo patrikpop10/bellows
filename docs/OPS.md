@@ -16,6 +16,17 @@ Configuration precedence: **flag > env > default**. Env names: `BELLOWS_PORT`, `
 want more; see OPS §6 drain). (`--ops-port`/`BELLOWS_OPS_PORT`: `-1`/unset = disabled, `0` = ephemeral —
 the bound port is printed at startup and served at `/varz`.)
 
+### Single server per machine (M8)
+
+`bell serve` takes a machine-wide advisory lock (temp-dir `bellows.serve.lock` — `/tmp` by
+default, honors `TMPDIR`; ProgramData on Windows) for the lifetime of the handle — the OS releases it on any exit, `kill -9` included,
+so there is no stale-lock recovery. A second serve REFUSES to start (exit 3) and prints the
+holder's pid/id/port. Containers and per-user dev boxes get the guarantee for free; to run two
+brokers on one host deliberately, use a container per broker (the lock is per-filesystem).
+
+`bell sub` exits nonzero the moment its connection dies (server drained/crashed/lost) — it never
+hangs on a finished socket. The client primitive is `BellowsClient.Closed` (reason as result).
+
 ### systemd unit
 
 ```ini

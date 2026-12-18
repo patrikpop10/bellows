@@ -130,20 +130,57 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
     if ((Flag("max-payload", "BELLOWS_MAX_PAYLOAD") is string mp))
         cfg = cfg with { MaxPayload = int.Parse(mp) };
 
-    var server = new Server(cfg);
-    await server.StartAsync(new IPEndPoint(IPAddress.Any, cfg.Port));
-    Console.WriteLine($"bell serve: {cfg.ServerId} on :{server.Port} (BWP v0)" +
-        (cfg.OpsPort >= 0 ? $" ops :{server.OpsHttpPort}" : ""));
+    // One server per machine (OPS §1): the lock lives as long as the FileStream handle — the OS
+    // drops it on ANY exit including kill -9, so there is no stale-lock protocol to get wrong.
+    // Unix: the temp dir (TMPDIR-aware: machine-wide /tmp by default, isolated under containers
+    // and private-tmp sandboxes); Windows: ProgramData is the per-machine equivalent.
+    string lockDir = OperatingSystem.IsWindows()
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "bellows")
+        : Path.GetTempPath();
+    string lockPath = Path.Combine(lockDir, "bellows.serve.lock");
+    string infoPath = lockPath + ".info"; // companion, shared-readable: holder diagnostics without
+                                          // fighting the exclusive handle (flock blocks re-opens)
+    FileStream? machineLock = null;
+    try
+    {
+        Directory.CreateDirectory(lockDir);
+        machineLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        byte[] who = Encoding.UTF8.GetBytes($"{Environment.ProcessId} {cfg.ServerId} :{cfg.Port} {DateTime.UtcNow:O}\n");
+        machineLock.SetLength(0);
+        machineLock.Write(who);
+        machineLock.Flush(flushToDisk: false);
+        File.WriteAllBytes(infoPath, who);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+    {
+        string holder = "unknown (or another user's lock)";
+        try { holder = File.ReadAllText(infoPath).Trim(); } catch { /* first-run or permissions */ }
+        Console.Error.WriteLine($"bell serve: REFUSED — another bell serve holds the machine lock {lockPath}\n  holder (last claimed): {holder}\n  one server per machine (docs/OPS.md §1)");
+        return 3;
+    }
 
-    var stop = new TaskCompletionSource();
-    Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.TrySetResult(); };
-    // MUST hold the registration: a finalized PosixSignalRegistration unregisters the handler
-    // and SIGTERM falls back to default-terminate (live check: rc=143 in 2 ms)
-    using var sigterm = System.Runtime.InteropServices.PosixSignalRegistration.Create(
-        System.Runtime.InteropServices.PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; stop.TrySetResult(); });
-    await stop.Task;
-    await server.DrainAsync(TimeSpan.FromSeconds(5));
-    return 0;
+    try
+    {
+        var server = new Server(cfg);
+        await server.StartAsync(new IPEndPoint(IPAddress.Any, cfg.Port));
+        Console.WriteLine($"bell serve: {cfg.ServerId} on :{server.Port} (BWP v0)" +
+            (cfg.OpsPort >= 0 ? $" ops :{server.OpsHttpPort}" : ""));
+
+        var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.TrySetResult(); };
+        // MUST hold the registration: a finalized PosixSignalRegistration unregisters the handler
+        // and SIGTERM falls back to default-terminate (live check: rc=143 in 2 ms)
+        using var sigterm = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+            System.Runtime.InteropServices.PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; stop.TrySetResult(); });
+        await stop.Task;
+        await server.DrainAsync(TimeSpan.FromSeconds(5));
+        return 0;
+    }
+    finally
+    {
+        machineLock?.Dispose(); // releases the flock/OS handle; the file itself is inert
+        try { File.Delete(lockPath); File.Delete(infoPath); } catch { /* best effort — next start truncates anyway */ }
+    }
 }
 
 async Task<int> SubAsync(Dictionary<string, string?> o)
@@ -154,7 +191,7 @@ async Task<int> SubAsync(Dictionary<string, string?> o)
     uint seen = 0;
 
     await using var client = await BellowsClient.ConnectAsync(Endpoint(o), ClientOpts(o));
-    var done = new TaskCompletionSource();
+    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     client.Subscribe(subject, m =>
     {
         Console.WriteLine($"[{m.Subject}] {Encoding.UTF8.GetString(m.Payload)}{(m.ReplyTo is not null ? $" -> {m.ReplyTo}" : "")}");
@@ -162,8 +199,15 @@ async Task<int> SubAsync(Dictionary<string, string?> o)
             done.TrySetResult();
     }, queue: o.GetValueOrDefault("queue"));
     Console.WriteLine($"subscribed: {subject}{(count != 0 ? $" (will exit after {count})" : " (Ctrl-C to quit)")}");
-    await done.Task;
-    return 0;
+    // Liveness (M8): a dead broker must take us down too — Closed carries the reason (server
+    // CLOSE/EOF/fault). Without this, `bell sub` hangs forever on a FINished socket.
+    var closed = client.Closed;
+    await Task.WhenAny(done.Task, closed);
+    if (done.Task.IsCompleted)
+        return 0;
+    Exception? why = await closed;
+    Console.Error.WriteLine($"sub: connection lost: {why?.Message ?? "peer closed"}");
+    return 1;
 }
 
 async Task<int> PubAsync(Dictionary<string, string?> o)

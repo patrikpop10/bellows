@@ -181,6 +181,20 @@ public class ServerTests
 
     [Theory]
     [MemberData(nameof(Engines))]
+    public async Task Closed_Signal_Fires_When_The_Server_Goes_Down(ServerEngine engine)
+    {
+        // M8 liveness primitive: every consumer that must not hang on a dead broker waits on
+        // client.Closed (bell sub uses it; the CLI-side exit is tested live in tools verification).
+        var server = await StartServerAsync(engine);
+        await using var client = await ConnectAsync(server);
+        Assert.False(client.Closed.IsCompleted);
+        await server.DisposeAsync(); // graceful: CLOSE + FIN
+        Exception? why = await client.Closed.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(nameof(ConnectionClosedException), why?.GetType().Name);
+    }
+
+    [Theory]
+    [MemberData(nameof(Engines))]
     public async Task RequestAsync_Carries_Inbox_Awaits_Reply(ServerEngine engine)
     {
         // Regression gate (found by the Bellows.Messaging P2 wiring): RequestAsync subscribed
