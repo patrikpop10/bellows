@@ -163,3 +163,21 @@ jobs:
           Start-Sleep 2
           ./dist/bell.exe ping --url 127.0.0.1:14250
           Stop-Process -Id $p.Id -Force
+      # The user-facing entry point (fresh-machine install): run the installer scripts
+      # exactly as a new machine would, against the assets that were just published.
+      - name: Installer script (unix)
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          bash scripts/install.sh --version "$GITHUB_REF_NAME" --prefix "$RUNNER_TEMP/bell" --no-path
+          "$RUNNER_TEMP/bell/bell" --version | grep -F "${GITHUB_REF_NAME#v}"
+      - name: Installer script (windows)
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          ./scripts/install.ps1 -Version $env:GITHUB_REF_NAME -Token $env:GH_TOKEN -Prefix "$env:RUNNER_TEMP\bell" -NoPath
+          & "$env:RUNNER_TEMP\bell\bell.exe" --version | Select-String $env:GITHUB_REF_NAME.TrimStart('v')
