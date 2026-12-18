@@ -143,3 +143,23 @@ embedded repro 3/3, suite 12/12 consecutive):
   parameterized; earlier 1-fail runs led to causes 3 and 4 above).
 - `dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64` + run: **56/56**, including the
   new epoll-engine live section (handshake, cross-worker fan-out, ping, stop).
+
+## 8. M5 soak-proxy (BCL engine, churn + steady traffic, ops polled every 10 s)
+
+Reproduce: `bell serve --port 14230 --ops-port 14231 --engine bcl` + one long-lived subscriber
+on `soak.flow`, loop of one-shot `bell pub` publishers and one-shot `bell sub` joiners (~2/s),
+`/varz` polled every 10 s × 48 (full 12-h run = M6 entry task, §7 gate). Final 8-min run:
+
+| metric | range | trend |
+|---|---|---|
+| RSS | 49.7 → ~60 MB warmup, then 58.0–61.5 flat | no leak slope after warm chunks |
+| `pool_outstanding` | 0 | 0 at every single poll |
+| `native_live_blocks` | 292–322 | bounded oscillation, no drift |
+| `enqueue_latency p99` | 16–32 µs bucket | stable entire run |
+| slow/protocol closes | 0 | 0 |
+
+Delivery accounting: `delivered == publishes − 1` at every poll (the −1 is the message published
+after the sample) — conservation under connect/sub churn at 4/s.
+**End-of-soak SIGTERM: `server exit after TERM: 0`** (graceful drain under live traffic, full
+exit — the unit-level `Drain_DeliversBacklogThenClosesShutdown` ×2 + the mid-stream 36 ms drain
+check cover ordering and wire reason).

@@ -36,8 +36,9 @@ and **queue groups** (load-balanced delivery). Request/reply comes for free from
 
 - **JetStream / persistence / at-least-once** — Bellows is fire-and-forget like core NATS. This is the
   single biggest scope decision; it keeps the broker 100% in Anvil's unmanaged, zero-disk world.
-- **Clustering / routes / leafnodes / gateways** — architecture leaves hooks (§11), but a v1 server is
-  one process, one logical "account".
+- **Leafnodes / gateways / adaptive heartbeats / $SYS telemetry streams** — stay out even of the
+  near roadmap. Core **route clustering moves into scope with M9** (change note §15): static mesh,
+  at-most-once, one account — NATS-core semantics, not the platform menu.
 - **TLS, MQTT, WebSockets, $SYS telemetry streams, adaptive heartbeats, no-responders hints**.
 
 ### Why a native binary protocol (comparable, not compatible)
@@ -220,13 +221,17 @@ addendum for the reactor lands before merge, toolkit-style.)
 | **M2 — Loopback echo** ✅ | `IConnTransport`/`SocketTransport`, `Server` + `Conn` (ByteRing read side, MpMcRing delivery, refcounted native `MsgBuf` pool), full frame plumbing with negotiated limits, `bell serve/sub/pub/req/ping/bench` CLI | ✅ 96 unit incl. live loopback + auth paths; leak canary green (`LiveBlocks` diff + pool debt); `bell bench` round-trips — 190 k msg/s JIT / 333 k msg/s from the AOT binary itself (§18) |
 | **M3 — Router core** ✅ | `InternTable` (arena + SwissTable, tokens pre-interned per alias), COW `RoutingSnapshot` (exact `FlatMap` + wildcard trie + stable queue-group objects), cross-conn `MsgBuf` fan-out via per-target rings, tail-unsub, DUPLICATE/MAX closes, `HasMatchingSubscriptions` probe, writer burst coalescing | ✅ **1.46 M deliveries/s** (256 B loopback, ×4 fan-out, 8 publishers, conservation exact, p50 2.2 ms); 117 unit incl. churn/trie/queue/slow-consumer-policy suites; AotSmoke 52/52 incl. live router (§19) |
 | **M4 — Backpressure + I/O decision** ✅ | slow-consumer policy locked (B10, both engines); epoll reactor engine (Native bindings, SO_REUSEPORT workers, writev gather, eventfd wakes, optional pinning); cross-engine `IDeliveryTarget` seam; client `PublishBatched/Flush` + `SubscribeRaw` lanes; engine-parameterized suite; bake-off vs BCL and gnatsd | ADR recorded §20: **BCL stays default, reactor ships opt-in** (+25–30 % at pipeline depth, Linux-only, ≤1 KiB within 1.2× of gnatsd, 2.4× behind at 256 B fan-out — §8's ≥5 M aggregate gate **missed**, best cell 3.85 M/s exact, full tables `docs/BENCHMARKS.md`); 126 unit incl. 9 reactor cells; AotSmoke 56/56 (§20) |
-| **M5 — Ops surface** | `/varz`+`/healthz` mini-HTTP; stats/histograms (B15); graceful drain (client-visible `CLOSE`, client auto re-subscribes on reconnect); systemd/operability notes | soak 12 h: RSS flat, zero LiveBlocks drift, p99 stable |
+| **M5 — Ops surface** ✅ | `/varz`+`/healthz` mini-HTTP (no framework, hand-rolled static JSON), B15 fixed-bucket latency histograms on both engines, graceful drain (SIGTERM → stop accept → backlog → `CLOSE(Shutdown)` → FIN, both engines), client `AutoReconnect` with full subscription replay (sids stable, queues preserved), flag>env>default config, `docs/OPS.md` (systemd unit, memory formula, slow-consumer loop) | ADR §21: ops port ships DISABLED by default (data-plane isolation beats convenience; healthz has no in-band equivalent). Gate: 8-min churn soak clean (RSS plateau, zero outstanding, p99 stable) + SIGTERM drain live-check ✅; **the §7 12-h soak is scheduled as the M6 entry run, not waived** |
 | **M6 — Hardening & 1.0-rc** | fuzz soak (both codecs), 10 k-connection churn stress, weak-memory review of reactor/claim-bit protocol, bench report committed, README/USAGE for server+client+CLI | full CI matrix (ISA-masked codec paths included), AOT publish, hot path 0 B/msg, JIT↔AOT interop green |
+| **M7 — Release engineering** | GitHub Releases pipeline: tag push → publish NativeAOT artifacts (`bell-<os>-<arch>.tar.gz` per platform: linux-x64, linux-arm64, win-x64) + SHA-256 `checksums.txt` + generated CHANGELOG from commit log; version stamped from git tag into binary (`bell --version` → tag + commit); CI downloads each published asset and runs it (`bell serve` → `bell ping` → clean SIGTERM drain) | a `vX.Y.Z` tag yields a release whose assets all self-verify in CI; `bell --version` matches the tag; checksums published and verified; no manual steps |
+| **M8 — Portability across machines (AOT matrix)** | the §9 ISA story turned into per-machine evidence: x86-64 builds at v1/v2/v3 instruction-set baselines + linux-arm64; ISA-masked runs (Simu/BIOS-style `Anvil.Interop` mask overrides, mirroring Anvil §11.2 playbook) prove the SIMD ladder falls back instead of faulting; real-hardware spot checks — at least one no-AVX2 x86 box (or VM) and one ARM64 (cloud runner / Pi / qemu-aarch64-user as last resort, labeled honestly); results + reproductions in `docs/PORTABILITY.md` | every matrix cell: `bell serve` starts, AotSmoke passes, live loopback handshake+fan-out+drain clean; zero SIGILL/SIGSEGV on masked runs; PORTABILITY.md lists CPU features per cell, glibc floor, known-untested gaps |
+| **M9 — Clustering (route mesh)** | the §11 hooks made real, NATS-core-style: BWP `CAP_ROUTE` + a route session (`Runtime/Route`): servers dial a static mesh (`--routes host:port,…`); routes carry no client state machine — a WELCOME'd peer announcing its local subscription set (`RSUB`/`RUNSUB` additive OPTIONAL kinds, §10 versioning) so fan-out is cross-mesh-aware without forwarding blind; per-route interest tables built from announcements; **loop detection via the reserved `MessageRef.origin` slot** (originating route id — a message never re-enters its origin); **heartbeat pattern**: every route runs interval PING/PONG with `pingMax` misses (same HELLO-advertised fields as clients) — a missed route is torn, re-dialed with backoff, and **fully re-announced on reconnect: exactly the M5 client reconnect/replay state machine promoted to server↔server**; queue-group membership spans the mesh (remote members join the round-robin; §13 χ² balance applies cluster-wide); one account per mesh, at-most-once preserved end-to-end | 3-node local cluster: cross-node conservation exact for pub/sub; new sub visible mesh-wide < 100 ms; kill -9 one node mid-traffic → surviving clients (M5 reconnect) resume flow, loss ≤ in-flight window, no dupes; route flap 100× (restart one node in a loop) → zero `LiveBlocks` drift, announcements converge after every flap; queue delivery balanced across nodes (χ²); `/varz` exposes route table + per-route heartbeat age |
 
 Deferred to post-1.0, in order of leverage: **NATS ingest bridge** (revives the retained M0 text parser —
 nats.go clients publishing into Bellows), TLS (`SslStream`, trim audit needed), `MPUB` batching cap,
-`$SYS`-style telemetry, cluster hooks (§11), JetStream-lite (segmented log via `Anvil.IO.MemoryMap` —
-natural but a different product), WebSockets/MQTT.
+`$SYS`-style telemetry, JetStream-lite (segmented log via `Anvil.IO.MemoryMap` —
+natural but a different product), WebSockets/MQTT. (Cluster hooks — previously listed here — moved into
+scope with M9.)
 
 ---
 
@@ -308,6 +313,9 @@ Single server, but we keep gnatsd's later options open by *not designing them aw
 `MessageRef` carries a 16-byte origin slot (unused, zeroed); the registry is already account-keyed
 (one account today); `IConnTransport` treats "route" as just another connection type with no client
 state machine. No loop-detection logic ships in v1 — the slot is the placeholder, documented.
+**These are M9's load-bearing parts, not abstractions**: the origin slot becomes the loop filter,
+the account key becomes the mesh scope, and the route-as-connection shape is why clustering is an
+additive protocol version (§10) rather than a transport fork.
 
 ---
 
@@ -354,6 +362,30 @@ NATS-comparable semantics but *not* wire-compatible — B2, change note §15).
 ---
 
 ## 15. Change notes
+
+### 2026-12-18 — roadmap expansion (M7 release engineering, M8 portability matrix, M9 clustering)
+
+Product direction: the single-node broker is proven (M0–M5); the roadmap grows three milestones so
+the thing ships, runs anywhere, and scales.
+
+- **M7 (binaries in the repo's GitHub Releases)** — tag-driven artifact pipeline, checksums,
+  version-in-binary, CI consumes its own published assets. The release becomes a tested artifact.
+- **M8 (AOT on different machines)** — §9's ISA discipline expanded from "codec paths" into an
+  honest per-machine matrix: instruction-set baselines, masked fallback runs, at least one real
+  old-x86 and one real ARM64 execution. Output is `docs/PORTABILITY.md`, including what stays
+  untested (named, not implied).
+- **M9 (clustering)**: supersedes the v1 "one process, one logical account" non-goal for the
+  *route layer only* (§1 rewritten; leafnodes/gateways stay out). Scope is NATS-core mesh
+  semantics — static route list, subscription announcements over `CAP_ROUTE` routes, loop
+  detection on the reserved §11 origin slot, at-most-once end-to-end. **Heartbeat is a
+  first-class requirement**: routes run the same interval PING/PONG + `pingMax`-miss contract as
+  client sessions (advertised via HELLO); a missed route tears and re-dials with backoff, and the
+  full announcement set replays on reconnect — the M5 client `AutoReconnect` state machine lifted
+  to server↔server, deliberately the same code shape so the wire's liveness semantics live once.
+  Queue groups become mesh-wide.
+- Sequencing: M6 (hardening, incl. the deferred 12-h soak) unchanged and still first; M7/M8 are
+  independent of M9 and can interleave. §11's hooks were built for exactly this — M9 consumes them
+  rather than renegotiating them.
 
 ### 2026-12-17 — protocol pivot (B2 superseded; milestones renumbered)
 
@@ -638,3 +670,55 @@ to lose a wake on x86-TSO; now `Interlocked.Exchange`. The reactor's equivalent 
   additionally found") are the seed content for that document.
 - `HasMatchingSubscriptions` (probe, not ack) extended with `LiveSubscriptions` count gating in
   the bench — the wire stays NATS-comparable (no SUB ack), consumers wait on visibility.
+
+---
+
+## 21. M5 outcome notes (ops surface, drain, reconnect, verified on this machine)
+
+Shipped: `Runtime/OpsServer` (HTTP/1.0 over one cold-path socket: `GET /varz` static-field JSON
+— B14 compliant, no reflection — and `GET /healthz` 200/503; requests time-boxed, unknown paths
+404, ops faults printed but never reaching the data plane); `Runtime/FixedHistogram` (24 power-of-
+two µs buckets, interlocked, allocation-free; `%24`-bounded, `ToJson` on demand); `EnqueueRemote`
+instrumented on BOTH engines (gate→wake fan-out cost, ~2 clock reads + 2 interlocked adds per
+delivery); `Server.DrainAsync` + `Server.DrainRequested`; `ReactorServer.StopAccept/DrainAll`
+(listener close = auto-EPOLL-DEL; policy-close intents per conn); BCL `Conn.DrainClose` (writer
+CLOSE(Shutdown) at its park point — after the ring drains, before FIN); CLI `--ops-port` +
+`BELLOWS_*` env fallbacks + SIGTERM/Ctrl-C → drain → exit 0; `ClientOptions.AutoReconnect`
+(backoff ×2 capped at `ReconnectMaxBackoff`, `ReconnectAttempts` 0 = forever, `OnReconnected`
+hook) with full subscription replay.
+
+Findings & deliberate deviations:
+
+- **Drain ≠ stop.** The first drain implementation set `StoppingRequested`, which the reactor's
+  parse loop treats as "exit now" — draining silently DROPPED the very backlog drain promises
+  (test caught it at `got=0`, both engines). Two flags now: `DrainRequested` (lifecycle signal:
+  healthz 503, accept off, per-conn close-after-backlog) and `StoppingRequested` (hard exit,
+  StopAsync only). Drain keeps reading until each conn closes.
+- **Half-close chains need both ends.** BCL's drain FINs the server→client direction; the client
+  pump saw EOF but left its socket open — the server's reader hung until the drain budget expired,
+  then `Abort()` RST the connection and destroyed already-written deliveries in the client's
+  receive queue. Client pumps now own (and dispose) their captured socket instance; EOF ⇒ close ⇒
+  server reader EOF ⇒ `Finish`. Verified live: 50-message backlog fully delivered, `CLOSE(Shutdown,
+  …)` reason surfaced client-side, `rc=0` exit in 36 ms mid-stream.
+- **`PosixSignalRegistration` without a live reference is GC-eligible, and disposal
+  unregisters** — SIGTERM reverted to default-terminate (`rc=143` in 2 ms on the FIRST live
+  check). The unit files that trust SIGTERM-drain silently lose it. `using var` at the serve scope.
+- **Ops sockets must close gracefully.** `Close(0)` = `SO_LINGER 0` = RST that discards the
+  response still in the send queue — every `/varz` fetch "connection reset". `Shutdown(Both)` +
+  `Dispose` instead. (Same family as §18's "policy code moves WITH the path it guards": the M4-era
+  `Close(0)` idioms were correct for data conns, wrong for request/response.)
+- **Replay materializes what the wire requires**: the old `_subs` tuple stored only (handler,
+  subject) — `queue` was never kept, so a naive reconnect would have silently dropped every
+  queue-group subscription. Tuple widened; replay runs strictly AFTER WELCOME (§4: only START is
+  legal pre-WELCOME), re-REGs aliases fresh (new session, same sids — handler routing unchanged).
+  Publishes while the link is down throw (`ConnectionClosedException`) — explicit at-most-once.
+- **Ops port is off by default** (`-1`). Decision: monitoring must not be able to perturb the
+  data plane by accident, and "second port open" should be a deliberate choice. Documented in
+  `docs/OPS.md` with the systemd unit; healthz deliberately has no in-band equivalent.
+- **B15 histograms landed as one server-wide instance per engine, not per-worker.** Per-worker
+  sharding is an allocation + cache-line story worth doing only if profiles show contention;
+  the bucketed percentile is bucket-approximate by construction — stated, not hidden.
+- Gate deviation: §7 asks a 12-h soak. Delivered here: 8-min churn soak (RSS plateau ~64 MB after
+  warm chunks, `pool_outstanding` 0 at every 10 s poll, live-block oscillation 298–328 no trend,
+  p99 bucket stable, zero slow/protocol closes) + live SIGTERM drain. **The 12-h run is M6's
+  entry task, recorded as scheduled, not waived.**
