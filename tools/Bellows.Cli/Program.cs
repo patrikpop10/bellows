@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using Bellows.Client;
 using Bellows.Runtime;
@@ -12,6 +13,18 @@ if (args.Length == 0)
 {
     PrintUsage();
     return 2;
+}
+
+// release identity (M7): version + commit are stamped at publish time via -p:Version /
+// -p:SourceRevisionId; --version must self-report exactly what the release pipeline claims.
+if (args[0] is "--version" or "version")
+{
+    var asm = typeof(Program).Assembly;
+    string info = asm.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion
+                  ?? asm.GetName().Version?.ToString(3) ?? "dev";
+    Console.WriteLine($"bell {info} ({System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier}, " +
+        $"{(System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported ? "jit" : "aot")})");
+    return 0;
 }
 
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -45,6 +58,7 @@ void PrintUsage()
 {
     Console.WriteLine("""
         bell — Bellows broker CLI (BWP v0)
+          bell --version | version
           bell serve  [--port 4222] [--token T] [--max-payload N] [--id NAME]
                       [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N]
           bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]

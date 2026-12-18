@@ -10,3 +10,8 @@ TestResults/
 .publish/
 bench-artifacts/
 *.binlog
+
+# release packaging artifacts (M7)
+bell-*.tar.gz
+bell-*.zip
+bell-*.sha256

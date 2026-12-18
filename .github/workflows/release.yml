@@ -1,0 +1,161 @@
+name: release
+
+# M7: tag push (vX.Y.Z) -> per-platform NativeAOT binaries -> GitHub Release with
+# checksums -> CI DOWNLOADS ITS OWN ASSETS and runs them. No manual steps.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+            ext: tar.gz
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            ext: tar.gz
+          - os: windows-2022
+            rid: win-x64
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Install clang (NativeAOT)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Publish AOT binary (version = tag)
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          dotnet publish tools/Bellows.Cli -c Release -r ${{ matrix.rid }} \
+            -p:Version="$VERSION" -p:SourceRevisionId="${GITHUB_SHA::7}"
+      - name: Package
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PUB=tools/Bellows.Cli/bin/Release/net11.0/${{ matrix.rid }}/publish
+          stage=$(mktemp -d)
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp "$PUB/Bellows.Cli.exe" "$stage/bell.exe"
+            cp LICENSE "$stage/LICENSE"
+            7z a -tzip "bell-$VERSION-${{ matrix.rid }}.zip" "$stage/bell.exe" "$stage/LICENSE"
+          else
+            cp "$PUB/Bellows.Cli" "$stage/bell"
+            cp LICENSE "$stage/LICENSE"
+            tar czf "bell-$VERSION-${{ matrix.rid }}.tar.gz" -C "$stage" bell LICENSE
+          fi
+          sha256sum "bell-$VERSION-${{ matrix.rid }}".* > "bell-$VERSION-${{ matrix.rid }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.rid }}
+          path: |
+            bell-*.tar.gz
+            bell-*.zip
+            bell-*.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+      - name: Aggregate checksums
+        run: cat *.sha256 | sort > checksums.txt && sha256sum -c checksums.txt
+      - name: Changelog from commit log
+        run: |
+          PREV=$(git tag --sort=-v:refname --merged HEAD | grep -v "^${GITHUB_REF_NAME}$" | head -1)
+          if [ -n "$PREV" ]; then RANGE="$PREV..${GITHUB_REF_NAME}"; else RANGE="${GITHUB_REF_NAME}"; fi
+          {
+            echo "## What shipped since ${PREV:-the beginning}"
+            git log --no-merges --pretty='- %s (%h)' "$RANGE"
+          } > notes.md
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "Bellows $GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            bell-*.tar.gz bell-*.zip checksums.txt
+
+  # The gate IS the release: download each published asset exactly as a user would,
+  # verify its checksum, run --version, and smoke the binary (serve -> ping -> drain).
+  verify-assets:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+          - os: windows-2022
+            rid: win-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release download "$GITHUB_REF_NAME" --clobber
+          sha256sum -c checksums.txt --ignore-missing
+      - name: Extract (unix)
+        if: runner.os == 'Linux'
+        run: tar xzf "bell-${GITHUB_REF_NAME#v}-${{ matrix.rid }}.tar.gz"
+      - name: Extract (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          Expand-Archive "bell-$v-${{ matrix.rid }}.zip" -DestinationPath .
+      - name: --version must match the tag
+        shell: bash
+        run: |
+          BELL=$( [ "$RUNNER_OS" = "Windows" ] && echo ./bell.exe || echo ./bell )
+          "$BELL" --version | tee version.txt
+          grep -F "${GITHUB_REF_NAME#v}" version.txt
+      - name: Serve -> ping -> bench -> SIGTERM drain
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ./bell serve --port 14250 --ops-port 14251 --engine epoll --workers 2 & SPID=$!
+          sleep 1
+          ./bell ping --url 127.0.0.1:14250
+          ./bell bench --url 127.0.0.1:14250 --subject rv --msgs 50000 --size 256 --sub-conns 4 --pub-conns 4 | grep "conservation    : exact"
+          curl -fsS http://127.0.0.1:14251/healthz | grep -q ok
+          kill -TERM $SPID
+          wait $SPID   # must exit 0 (graceful drain)
+      - name: Serve -> ping (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # windows has no SIGTERM equivalent for a graceful drain assertion (SIGINT path is
+          # covered by the unit gate); this leg proves the binary SERVES + speaks BWP at all
+          $p = Start-Process -FilePath ./bell.exe -ArgumentList 'serve','--port','14250','--ops-port','-1' -PassThru
+          Start-Sleep 2
+          ./bell.exe ping --url 127.0.0.1:14250
+          Stop-Process -Id $p.Id -Force
