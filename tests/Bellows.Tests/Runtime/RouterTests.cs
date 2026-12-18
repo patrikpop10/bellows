@@ -121,7 +121,10 @@ public class RouterTests
                         all.TrySetResult();
                 }, queue: "workers");
             }
-            await WaitUntil(() => server.HasMatchingSubscriptions("jobs.>"), 2000);
+            // COUNT gate, not HasMatching: all members' SUBs must be in the snapshot before the
+            // flood — HasMatching goes true on the FIRST member, letting RR starve late joiners
+            // (M6 Windows CI: "queue member starved: 0")
+            await WaitUntil(() => server.LiveSubscriptions >= members, 2000);
 
             for (int i = 0; i < total; i++)
             {
@@ -287,7 +290,9 @@ public class RouterTests
             var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             clients[1].Subscribe("metrics.*", _ => { counts[0]++; check(); });
             clients[2].Subscribe("metrics.cpu", _ => { counts[1]++; check(); });
-            await WaitUntil(() => server.HasMatchingSubscriptions("metrics.cpu"), 2000);
+            // both subscriptions must be live before publishing (count gate — the two subs are
+            // different patterns; HasMatching on one subject could pass with the other missing)
+            Assert.True(await WaitUntil(() => server.LiveSubscriptions >= 2, 2000), "fan-out subs never both registered");
             for (int i = 0; i < total; i++)
                 clients[0].Publish(i % 2 == 0 ? "metrics.cpu" : "metrics.mem");
             await both.Task.WaitAsync(Patience);
@@ -306,12 +311,13 @@ public class RouterTests
         }
     }
 
-    private static async Task WaitUntil(Func<bool> condition, int timeoutMs = 2000)
+    private static async Task<bool> WaitUntil(Func<bool> condition, int timeoutMs = 2000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;
         while (!condition() && Environment.TickCount64 < deadline)
             await Task.Delay(5);
         if (!condition())
             throw new TimeoutException("condition not met in time");
+        return condition();
     }
 }
