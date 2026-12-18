@@ -21,7 +21,8 @@ usage: install.sh [--version TAG] [--prefix DIR] [--no-path]
   --version TAG   release to install (default: latest)
   --prefix DIR    install directory (default: ~/.local/bin, fallback /usr/local/bin)
   --no-path       don't add the install dir to PATH via the shell rc
-env: BELL_REPO, BELL_VERSION, BELL_PREFIX, GH_TOKEN/GITHUB_TOKEN (repo is private until opened)
+env: BELL_REPO, BELL_VERSION, BELL_PREFIX, GH_TOKEN/GITHUB_TOKEN (optional — repo is public;
+           set only when pointing BELL_REPO at a private fork)
 EOF
 }
 

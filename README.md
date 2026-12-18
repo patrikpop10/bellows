@@ -29,12 +29,13 @@ dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && \
 ### Installing on a fresh machine (no build)
 
 ```bash
-bash scripts/install.sh     # Linux x64/arm64: latest release -> sha256 verify -> ~/.local/bin + PATH entry
-pwsh scripts/install.ps1    # Windows x64: -> %LOCALAPPDATA%\Programs\bell + user PATH
+curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install.sh | bash
+                              # ...or from a clone:  bash scripts/install.sh
+pwsh scripts/install.ps1      # Windows x64: -> %LOCALAPPDATA%\Programs\bell + user PATH
 ```
 
-The scripts use `gh` when present, otherwise `curl`/`Invoke-WebRequest` with `GH_TOKEN`
-(repo is private until opened); `--version TAG` / `-Version` pins a release. What a fresh
+The scripts use `gh` when present, otherwise plain `curl`/`Invoke-WebRequest` — the repo is
+public, no token needed; `--version TAG` / `-Version` pins a release. What a fresh
 machine needs to **run** the binary is nothing beyond the OS: the NativeAOT build links
 only `libc`/`libm` (glibc >= 2.34 floor — checked by `install.sh`, `musl` rejected with a
 pointer) and Windows 10+ ships the required UCRT in-box. No .NET runtime, no clang — those
@@ -90,7 +91,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | ~~M4~~ ✅ | Backpressure locked; BCL-vs-epoll bake-off + gnatsd yardstick — B16 ADR: BCL default, reactor opt-in (best cell 3.85 M/s exact) |
 | ~~M5~~ ✅ | Ops: `/varz`+`/healthz`, latency histograms, graceful drain, client auto-reconnect, systemd docs — 12-h soak scheduled as M6 entry |
 | M6 🚧 | Hardening: fuzz soak (80 M ✅), 10 k-conn churn ✅, wire abuse ✅, memory-model review ✅, JIT↔AOT interop ✅ — 12-h soak in flight, closes M6 formally |
-| ~~M7~~ ✅ | Releases: tag → AOT binaries ×3 platforms + checksums, CI verifies its own published assets; repo private; `bell --version` stamped — v0.1.0 live |
+| ~~M7~~ ✅ | Releases: tag → AOT binaries ×3 platforms + checksums, CI verifies its own published assets; repo public since Dec-18; `bell --version` stamped — v0.1.0 live |
 | M8 | Portability: AOT across machines — ISA baselines (x86-64 v1/v2/v3, arm64), masked-fallback proofs, `docs/PORTABILITY.md` |
 | M9 | Clustering: NATS-style route mesh — `CAP_ROUTE`, subscription announcements, origin-slot loop filter, route heartbeat PING/PONG + reconnect-and-re-announce (M5 replay state machine, server-grade), mesh-wide queue groups |
 
