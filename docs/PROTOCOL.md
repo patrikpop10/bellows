@@ -55,6 +55,21 @@ u32 frameLen │ u16 kind │ u8 flags │ u8 reserved │ body[frameLen - 4]
 | `PUB` | 0x13 | client→server | **hot path** — `u32 subjAlias, u32 replyAlias, u8 subjMode, u8 replyMode, u16 reserved` (12 bytes) + (`string subject` if subjMode=2) + (`string reply` if replyMode=2) + `rest = payload` |
 | `DELIVER` | 0x14 | server→client | `u32 sid, u32 subjAlias, u32 replyAlias, u8 subjMode, u8 replyMode, u16 reserved` (16 bytes) + (`string subject` if subjMode=2) + (`string reply` if replyMode=2) + `rest = payload` |
 | `MPUB` | 0x15 | client→server | **reserved** — capability-gated (`CAP_MPUB`); body undefined in v0; a v0 receiver treats the kind as unknown (OPTIONAL rule applies) |
+| `RSUB` | 0x16 | route→route | **M9** — `u32 subjAlias, u32 queueAlias, u8 subjMode, u8 queueMode, u8 reserved0, u8 reserved1` (12 B) + inline strings per mode. Announces ONE local subscription (with its queue group, if any) to a mesh peer. Always written with `OPTIONAL` |
+| `RUNSUB` | 0x17 | route→route | **M9** — identical body; retracts that interest |
+
+**Caps bits** (`HELLO.caps`, `START.caps`, `WELCOME.grantedCaps`): `CAP_MPUB = 0x1` (reserved, body
+undefined in v0) · `CAP_ROUTE = 0x2` (M9 route sessions: `RSUB`/`RUNSUB` + forwarded `PUB` + route
+heartbeat). A peer may *request* caps without receiving them — the grant is the receiver's answer in
+`WELCOME.grantedCaps`, and for `CAP_ROUTE` a server grants it **only** to a START carrying the route
+credential (§12's trust rule, `docs/CLUSTERING.md` D1/D3). A connection that is not granted it is an
+ordinary client, whatever it asked for.
+
+`RSUB`/`RUNSUB` are legal **only** on a session whose negotiated caps include `CAP_ROUTE`; either frame
+on an ordinary client session closes `PROTOCOL_VIOLATION` (a client must not be able to inject or
+delete mesh-wide interest). They carry no `sid`: route interest is a per-`(subject, queue)` **set**,
+re-announcing an existing entry must not create a second delivery row, and §5's alias rules apply
+unchanged (alias mode ⇒ non-zero alias, inline mode ⇒ alias field zero).
 
 Field groups that are fixed-width are encoded in declaration order (G2 `[NativeStruct]` codecs —
 wire layout is field order, never memory layout; padding fields are explicit `u8/u16`).
@@ -192,6 +207,9 @@ Reference encoder vectors (regenerate: `dotnet run --project tools/Bellows.GenGo
 | `sub` | 24 | 140000001100000001000000650000006600000001010000 |
 | `sub_inline` | 29 | 1900000011000000020000000000000000000000020000000300612e62 |
 | `unsub` | 16 | 0c000000120000000200000003000000 |
+| `rsub` | 20 | 1000000016008000650000006600000001010000 |
+| `rsub_inline` | 25 | 15000000160080000000000000000000020000000300612e62 |
+| `runsub` | 20 | 1000000017008000650000000000000001000000 |
 | `pub` | 52 | 30000000130000006500000000000000010200000d007265706c792e696e626f782e7868656c6c6f20676f6c64656e2077697265 |
 | `pub_empty` | 20 | 1000000013000000650000000000000001000000 |
 | `deliver` | 44 | 2800000014000000010000006500000000000000010200000d007265706c792e696e626f782e78776f726c64 |

@@ -15,6 +15,12 @@ public enum FrameKind : ushort
     Pub = 0x13,
     Deliver = 0x14,
     Mpub = 0x15, // reserved: capability-gated, undefined body in v0
+
+    // M9 route mesh (docs/CLUSTERING.md): interest announcements, legal only on a CAP_ROUTE session.
+    // Both are ALWAYS written with the OPTIONAL flag (§2), so a pre-M9 peer skips them by rule
+    // instead of closing UNKNOWN_KIND — that is what keeps clustering additive rather than a major.
+    Rsub = 0x16,
+    Runsub = 0x17,
 }
 
 /// <summary>Frame header flag bits (PROTOCOL.md §2).</summary>
@@ -58,6 +64,11 @@ public enum Caps : uint
 {
     None = 0,
     Mpub = 1,
+    /// <summary>M9: the peer speaks route sessions (RSUB/RUNSUB + forwarded PUB + route heartbeat).
+    /// A server GRANTS this only to a START presenting the route credential (ServerConfig.RouteToken),
+    /// so an unprivileged peer degrades to an ordinary client instead of learning the mesh's whole
+    /// subject universe (docs/CLUSTERING.md D1/D3). Grant is the receiver's answer, not a request.</summary>
+    Route = 2,
 }
 
 /// <summary>Protocol-level defaults and hard constants.</summary>

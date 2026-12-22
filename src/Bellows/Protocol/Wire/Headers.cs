@@ -82,6 +82,23 @@ public partial struct UnsubFixed
     public uint MaxMsgs;
 }
 
+/// <summary>
+/// RSUB / RUNSUB body (12 B) + optional inline refs — SUB's shape WITHOUT the sid (M9,
+/// docs/CLUSTERING.md D4): route interest is a per-(subject, queue) <em>set</em>, not a
+/// session-scoped stream, so there is no sid to name and re-announcing an existing interest must
+/// not create a second delivery row on the peer. Same ref-mode rules as SUB (§3, §5).
+/// </summary>
+[NativeStruct]
+public partial struct RsubFixed
+{
+    public uint SubjAlias;
+    public uint QueueAlias;
+    public byte SubjMode;
+    public byte QueueMode;
+    public byte Reserved0;
+    public byte Reserved1;
+}
+
 /// <summary>PUB header — the hot path (12 B) + optional inline refs + payload = rest.</summary>
 [NativeStruct]
 public partial struct PubFixed

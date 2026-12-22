@@ -87,7 +87,12 @@ public static class FrameReader
         (ushort)FrameKind.Hello or (ushort)FrameKind.Start or (ushort)FrameKind.Welcome
         or (ushort)FrameKind.Ping or (ushort)FrameKind.Pong or (ushort)FrameKind.Close
         or (ushort)FrameKind.Reg or (ushort)FrameKind.Sub or (ushort)FrameKind.Unsub
-        or (ushort)FrameKind.Pub or (ushort)FrameKind.Deliver => true,
+        or (ushort)FrameKind.Pub or (ushort)FrameKind.Deliver
+        // M9: known here, but only a CAP_ROUTE session may ACT on them — the client session loops
+        // (Conn/ReactorConn) reject these kinds as a violation. Leaving them out would make the
+        // route's own reader SKIP them, and that rule is for a peer that has not learned the kind,
+        // not for one that has.
+        or (ushort)FrameKind.Rsub or (ushort)FrameKind.Runsub => true,
         _ => false, // Mpub stays 'reserved kind' in v0
     };
 }

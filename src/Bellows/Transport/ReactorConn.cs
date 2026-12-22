@@ -320,6 +320,13 @@ internal sealed unsafe class ReactorConn : IDeliveryTarget
                 case FrameKind.Pong:
                     return true;
 
+                // M9: same rule as the BCL lane (Conn.HandleFrame) — route interest on a client
+                // session is a violation. Both engines must agree, or the protocol depends on --engine.
+                case FrameKind.Rsub:
+                case FrameKind.Runsub:
+                    QueueClose(CloseReason.ProtocolViolation, $"{f.Kind} on a client session");
+                    return false;
+
                 case FrameKind.Close:
                     return false;
 

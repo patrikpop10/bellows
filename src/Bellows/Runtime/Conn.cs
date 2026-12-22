@@ -365,6 +365,15 @@ internal sealed class Conn : IDeliveryTarget
                 case FrameKind.Pong:
                     return true; // server-side heartbeat accounting lands with M5
 
+                // M9: route interest frames are legal only on a CAP_ROUTE session. Reaching here
+                // means a non-route peer announced interest at us — there is no safe reading of that
+                // (it would let any client inject mesh-wide subscriptions or retract someone else's),
+                // so it is a violation, not an ignore.
+                case FrameKind.Rsub:
+                case FrameKind.Runsub:
+                    SendCloseSync(CloseReason.ProtocolViolation, $"{f.Kind} on a client session");
+                    return false;
+
                 case FrameKind.Close:
                     return false;
 

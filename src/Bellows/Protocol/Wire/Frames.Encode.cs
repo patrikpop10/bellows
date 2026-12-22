@@ -167,6 +167,31 @@ public static partial class Frames
         new UnsubFixed { Sid = sid, MaxMsgs = maxMsgs }.WriteTo(ref w);
     }
 
+    /// <summary>
+    /// RSUB / RUNSUB (M9) — one writer for both kinds: the bodies are identical and the kind byte is
+    /// what separates "this interest exists" from "it is gone". Always emitted with the OPTIONAL flag,
+    /// because a pre-M9 peer must skip it by rule (§2) rather than close the connection: that is the
+    /// whole reason clustering is additive. Subject is required, queue optional (empty = plain sub).
+    /// </summary>
+    public static void WriteRsub(ref BinWriter w, FrameKind kind, in SubjectRef subject, in SubjectRef queue)
+    {
+        if (kind is not (FrameKind.Rsub or FrameKind.Runsub))
+            throw new ArgumentException("kind must be Rsub or Runsub", nameof(kind));
+        subject.Validate(subjectRequired: true, "RSUB subject");
+        queue.Validate(subjectRequired: false, "RSUB queue");
+        uint body = (uint)RsubFixed.WireSize + (uint)subject.ExtraSize + (uint)queue.ExtraSize;
+        BeginFrame(ref w, kind, FrameFlags.Optional, body);
+        new RsubFixed
+        {
+            SubjAlias = subject.Alias,
+            QueueAlias = queue.Alias,
+            SubjMode = (byte)subject.Mode,
+            QueueMode = (byte)queue.Mode,
+        }.WriteTo(ref w);
+        WriteInline(ref w, subject);
+        WriteInline(ref w, queue);
+    }
+
     public static void WritePub(ref BinWriter w, in SubjectRef subject, in SubjectRef reply,
         ReadOnlySpan<byte> payload)
     {

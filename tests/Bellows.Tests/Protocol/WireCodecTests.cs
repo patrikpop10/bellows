@@ -33,6 +33,7 @@ public class WireCodecTests
         Assert.Equal(4, RegFixed.WireSize);
         Assert.Equal(16, SubFixed.WireSize);
         Assert.Equal(8, UnsubFixed.WireSize);
+        Assert.Equal(12, RsubFixed.WireSize); // M9: SUB (16) minus the sid — interest is a set, not a stream
         Assert.Equal(12, PubFixed.WireSize);
         Assert.Equal(16, DeliverFixed.WireSize);
     }
@@ -137,6 +138,74 @@ public class WireCodecTests
         var outcome = FrameReader.TryParse(frame, Limits, out _, out _, out FrameError error);
         Assert.Equal(FrameOutcome.Error, outcome);
         Assert.Equal(FrameError.UnknownKind, error);
+    }
+
+    // ---- M9 route interest (RSUB / RUNSUB) ---------------------------------------------------------
+
+    [Fact]
+    public void Rsub_DecodesBothRefModes()
+    {
+        var ann = Frames.ReadRsub(Frame("rsub").Body);
+        Assert.Equal(RefMode.Alias, ann.SubjMode);
+        Assert.Equal(Goldens.RegAlias, ann.SubjAlias);
+        Assert.Equal(RefMode.Alias, ann.QueueMode);      // queue group membership is announced too
+        Assert.Equal(Goldens.QueueAlias, ann.QueueAlias);
+        Assert.Equal(0, ann.SubjInline.Length);
+
+        var inline = Frames.ReadRsub(Frame("rsub_inline").Body);
+        Assert.Equal(RefMode.Inline, inline.SubjMode);
+        Assert.Equal(Goldens.InlineSubject, Encoding.UTF8.GetString(inline.SubjInline));
+        Assert.Equal(RefMode.None, inline.QueueMode);    // plain subscription, no group
+
+        var rev = Frames.ReadRsub(Frame("runsub").Body); // same body, different kind byte
+        Assert.Equal(Goldens.RegAlias, rev.SubjAlias);
+        Assert.Equal(RefMode.None, rev.QueueMode);
+    }
+
+    [Fact]
+    public void Rsub_KindsAreDistinctAndAlwaysOptional()
+    {
+        // The OPTIONAL bit is the entire interop story (PROTOCOL.md §2/§10): a pre-M9 peer must SKIP
+        // these frames rather than close UNKNOWN_KIND, so clustering stays additive instead of
+        // becoming a protocol major. Asserted on the frozen bytes, not on a code path.
+        foreach (string name in new[] { "rsub", "rsub_inline", "runsub" })
+        {
+            byte[] bytes = Vector(name).Bytes;
+            Assert.Equal(FrameFlags.Optional, bytes[6] & FrameFlags.Optional);
+            var outcome = FrameReader.TryParse(bytes, Limits, out RawFrame f, out int consumed, out _);
+            Assert.Equal(FrameOutcome.Ok, outcome); // this build knows the kinds…
+            Assert.Equal(consumed, bytes.Length);
+            Assert.Equal(name == "runsub" ? FrameKind.Runsub : FrameKind.Rsub, f.Kind);
+            Assert.True(f.IsOptional);
+        }
+    }
+
+    [Fact]
+    public void Rsub_EncoderRejectsBadShapes()
+    {
+        // Same §3/§5 discipline as SUB: an alias-mode ref must carry a non-zero alias…
+        Assert.Equal(CloseReason.BadAlias, Assert.Throws<WireException>(() =>
+            Build(static (ref Anvil.IO.BinWriter w) =>
+                Frames.WriteRsub(ref w, FrameKind.Rsub, SubjectRef.OfAlias(0), SubjectRef.None))).Reason);
+        // …a subject is required (an empty announce would silently retract nothing)…
+        Assert.Equal(CloseReason.ProtocolViolation, Assert.Throws<WireException>(() =>
+            Build(static (ref Anvil.IO.BinWriter w) =>
+                Frames.WriteRsub(ref w, FrameKind.Rsub, SubjectRef.None, SubjectRef.None))).Reason);
+        // …and the shared writer must not be talked into emitting some other kind.
+        Assert.Throws<ArgumentException>(() =>
+            Build(static (ref Anvil.IO.BinWriter w) =>
+                Frames.WriteRsub(ref w, FrameKind.Pub, SubjectRef.OfAlias(1), SubjectRef.None)));
+    }
+
+    // Frames.Write* take the writer by ref (the zero-copy encode contract), so the harness delegate
+    // must as well — same shape as Goldens.Build in the corpus.
+    private delegate void FrameBuilder(ref Anvil.IO.BinWriter w);
+
+    private static void Build(FrameBuilder build)
+    {
+        byte[] buf = new byte[8192];
+        var w = new Anvil.IO.BinWriter(buf);
+        build(ref w);
     }
 
     [Theory]

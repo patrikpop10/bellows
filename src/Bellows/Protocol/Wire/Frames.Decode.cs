@@ -47,6 +47,14 @@ public ref struct SubView
     public RefMode QueueMode; public uint QueueAlias; public ReadOnlySpan<byte> QueueInline;
 }
 
+/// <summary>RSUB / RUNSUB decode (M9) — SubView without the sid: interest is identified by its
+/// (subject, queue) pair alone, which is what makes an announce storm idempotent on the peer.</summary>
+public ref struct RsubView
+{
+    public RefMode SubjMode; public uint SubjAlias; public ReadOnlySpan<byte> SubjInline;
+    public RefMode QueueMode; public uint QueueAlias; public ReadOnlySpan<byte> QueueInline;
+}
+
 public ref struct PubView
 {
     public RefMode SubjMode; public uint SubjAlias; public ReadOnlySpan<byte> SubjInline;
@@ -186,6 +194,41 @@ public static partial class Frames
         CheckRefPair(view.SubjMode, view.SubjAlias, subjectRequired: true, "SUB subject");
         CheckRefPair(view.QueueMode, view.QueueAlias, subjectRequired: false, "SUB queue");
         int pos = SubFixed.WireSize;
+        if (view.SubjMode == RefMode.Inline)
+        {
+            StrResult s = ReadStr(body, pos);
+            view.SubjInline = s.Value;
+            pos = s.Next;
+        }
+        if (view.QueueMode == RefMode.Inline)
+        {
+            StrResult s = ReadStr(body, pos);
+            view.QueueInline = s.Value;
+            pos = s.Next;
+        }
+        RequireEnd(body, pos);
+        return view;
+    }
+
+    /// <summary>Decode RSUB or RUNSUB (M9) — identical bodies, so one reader. Reuses SUB's ref-pair
+    /// rules verbatim: an alias mode with alias 0 or an inline mode with a stale alias is a
+    /// ProtocolViolation, never a silent no-op (a mis-announced interest would otherwise quietly
+    /// starve a whole queue group on the far side of the mesh).</summary>
+    public static RsubView ReadRsub(ReadOnlySpan<byte> body)
+    {
+        RequireBytes(body, RsubFixed.WireSize);
+        var br = new BinReader(body);
+        RsubFixed f = RsubFixed.ReadFrom(ref br);
+        var view = new RsubView
+        {
+            SubjMode = (RefMode)f.SubjMode,
+            SubjAlias = f.SubjAlias,
+            QueueMode = (RefMode)f.QueueMode,
+            QueueAlias = f.QueueAlias,
+        };
+        CheckRefPair(view.SubjMode, view.SubjAlias, subjectRequired: true, "RSUB subject");
+        CheckRefPair(view.QueueMode, view.QueueAlias, subjectRequired: false, "RSUB queue");
+        int pos = RsubFixed.WireSize;
         if (view.SubjMode == RefMode.Inline)
         {
             StrResult s = ReadStr(body, pos);
