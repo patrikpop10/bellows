@@ -78,6 +78,11 @@ internal sealed class Route : IDeliveryTarget
 
     private long _pongTicks;
     private long _sinceMs;
+    // Heartbeat budget for THIS link (D6). Set from the peer's HELLO when we dialed, from our own
+    // config when we accepted (an acceptor never sees the dialer's HELLO — it sent its own).
+    private uint _pingIntervalMs;
+    private byte _pingMax;
+    private uint _pingOpaque;
 
     /// <summary>Peer's advertised serverId. Doubles as the route's identity for the ownership rule.</summary>
     public string? PeerId { get; private set; }
@@ -320,6 +325,11 @@ internal sealed class Route : IDeliveryTarget
                         return false;
                     }
                     PeerId = Encoding.UTF8.GetString(h.ServerId);
+                    // D6: a route is watched with the PEER's advertised budget. The dialer learns it
+                    // from HELLO; a listener never sees the dialer's HELLO (it sent its own), so the
+                    // listener falls back to its own config — same fields, same meaning.
+                    _pingIntervalMs = h.PingIntervalMs == 0 ? _server.Config.PingIntervalMs : h.PingIntervalMs;
+                    _pingMax = h.PingMax == 0 ? _server.Config.PingMax : h.PingMax;
                     _phase = AwaitWelcome;
                     SendStart(cfg);
                     return true;
@@ -505,9 +515,35 @@ internal sealed class Route : IDeliveryTarget
     {
         _phase = Live;
         _welcomed = true;
+        if (_pingIntervalMs == 0)
+        {
+            _pingIntervalMs = _server.Config.PingIntervalMs;
+            _pingMax = _server.Config.PingMax;
+        }
         Volatile.Write(ref _pongTicks, Environment.TickCount64);
         Volatile.Write(ref _sinceMs, Environment.TickCount64);
         _server.RouteEstablished(this);
+    }
+
+    /// <summary>Heartbeat budget the supervisor applies to this link (peer-advertised where known).</summary>
+    internal uint PingIntervalMs => _pingIntervalMs;
+    internal byte PingMax => _pingMax;
+
+    /// <summary>Queue a PING on the link's own lane. Ordered with data, so a PONG behind a backlog
+    /// proves the peer is draining — which is exactly what a stale-link detector should be measuring.</summary>
+    internal void SendPing()
+    {
+        uint op = (uint)Interlocked.Increment(ref _pingOpaque);
+        EnqueueCtrl(Bwp.FrameHeaderSize + PingFixed.WireSize,
+            (ref BinWriter w) => Frames.WritePingPong(ref w, FrameKind.Ping, op));
+    }
+
+    /// <summary>Declare the link dead (HEARTBEAT_MISSED, §8) and force the socket down so the session
+    /// unwinds now instead of when the peer notices. The supervisor's redial loop then takes over.</summary>
+    internal void TearHeartbeatMissed()
+    {
+        BuildClose(CloseReason.HeartbeatMissed, $"no PONG for {_pingIntervalMs * Math.Max(1, (int)_pingMax)} ms");
+        Abort();
     }
 
     /// <summary>Exactly one link per pair, or every forwarded message arrives twice. Both ends run
@@ -872,6 +908,15 @@ internal sealed class Route : IDeliveryTarget
         public byte[] Bytes;
         public ulong Id;
         public long[] Tokens;
+    }
+
+    /// <summary>Drop this link on request (Server.DropMeshLinks): CLOSE(NORMAL) then force the socket
+    /// down. The redial loop re-establishes it and RouteEstablished replays the interest set, which is
+    /// the same recovery a real partition-and-heal takes — so the flap gate exercises production code.</summary>
+    internal void BuildMeshTear(string reason)
+    {
+        BuildClose(CloseReason.Normal, $"route dropped: {reason}");
+        Abort();
     }
 
     /// <summary>Tear the session from the server side (drain/stop): CLOSE then let RunAsync unwind,

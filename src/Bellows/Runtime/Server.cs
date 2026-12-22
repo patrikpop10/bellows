@@ -83,6 +83,7 @@ public sealed class Server : IAsyncDisposable
     private ulong _meshSlots;
     private Socket? _routeListener;
     private Task? _routeAcceptLoop;
+    private Task? _meshPingLoop;
     private readonly List<Task> _routeDialers = [];
 
     public ServerConfig Config { get; }
@@ -196,6 +197,67 @@ public sealed class Server : IAsyncDisposable
         }
     }
 
+    /// <summary>M9 P4 — route liveness. DESIGN §15 makes the heartbeat a first-class requirement, and
+    /// §24/OPS record that NO interval sender existed anywhere before this (the server answered PING
+    /// and discarded PONG behind a stale "lands with M5" comment), so the sender is new; what was
+    /// "lifted from M5" is the reconnect/redial loop shape around it.
+    ///
+    /// One supervisor task per server rather than a timer per link: the mesh is small, the tick is
+    /// coarse, and a per-link timer is a allocation + threadpool churn multiplied by flap count.
+    /// Semantics per §7: age since last PONG beyond interval × pingMax ⇒ the link is dead → CLOSE
+    /// (HEARTBEAT_MISSED) + force the socket down; the dial loop redials and RouteEstablished replays
+    /// the full interest set. Pings ride the link's own delivery lane, so a PONG behind a backlog is
+    /// proof of draining rather than of a live process.</summary>
+    private async Task MeshPingLoopAsync(CancellationToken ct)
+    {
+        const int tickMs = 200;
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Task.Delay(tickMs, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            long now = Environment.TickCount64;
+            Route[] routes;
+            lock (_routesLock)
+                routes = [.. _routes];
+            foreach (Route r in routes)
+            {
+                if (!r.Established)
+                    continue;
+                uint iv = r.PingIntervalMs;
+                if (iv == 0)
+                    continue;
+                long age = now - r.LastPongMs;
+                long budget = (long)iv * Math.Max(1, (int)r.PingMax);
+                if (age > budget)
+                {
+                    r.TearHeartbeatMissed();
+                    continue;
+                }
+                if (age >= iv)
+                    r.SendPing();
+            }
+        }
+    }
+
+    /// <summary>Drop every live mesh link on purpose (operator bounce, and the 100× flap gate's lever).
+    /// Ownership is unchanged, so the dialing side re-dials and both sides replay interest — the same
+    /// path a real partition/heal takes.</summary>
+    public int DropMeshLinks(string reason = "operator")
+    {
+        Route[] routes;
+        lock (_routesLock)
+            routes = [.. _routes];
+        int dropped = 0;
+        foreach (Route r in routes)
+        {
+            if (!r.Established)
+                continue;
+            r.BuildMeshTear(reason);
+            dropped++;
+        }
+        return dropped;
+    }
+
     // ---- M9 route mesh supervisor -------------------------------------------------------------------
 
     /// <summary>Starts the route listener and one redial loop per configured peer. Called from
@@ -223,6 +285,7 @@ public sealed class Server : IAsyncDisposable
         _routeListener.Listen(64); // mesh-sized: one slot per peer, backlog is never deep
         RouteEndpoint = ((IPEndPoint)_routeListener.LocalEndPoint!).Port;
         _routeAcceptLoop = RouteAcceptLoopAsync(_cts.Token);
+        _meshPingLoop = MeshPingLoopAsync(_cts.Token);
         foreach (string peer in Config.Routes)
             _routeDialers.Add(DialLoopAsync(peer, _cts.Token));
     }
@@ -446,9 +509,10 @@ public sealed class Server : IAsyncDisposable
         foreach (Route r in routes)
             r.Abort();
 
-        var tasks = new List<Task>(sessions.Length + _routeDialers.Count + 1);
+        var tasks = new List<Task>(sessions.Length + _routeDialers.Count + 2);
         tasks.AddRange(sessions);
         if (_routeAcceptLoop is not null) tasks.Add(_routeAcceptLoop);
+        if (_meshPingLoop is not null) tasks.Add(_meshPingLoop);
         tasks.AddRange(_routeDialers);
         lock (_routesLock)
             _routeSessions.Clear();

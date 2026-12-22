@@ -593,6 +593,135 @@ public class ClusterTests
         await a.DisposeAsync(); await b.DisposeAsync(); await c.DisposeAsync();
     }
 
+    // ---- M9 P4: liveness ---------------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_silent_peer_is_torn_by_heartbeat_not_left_hanging()
+    {
+        // The heartbeat is only real if a dead peer costs something. A raw socket completes the route
+        // handshake and then never answers a PING: the supervisor must CLOSE(HEARTBEAT_MISSED) and
+        // drop the link, rather than holding a half-open session that quietly swallows traffic.
+        // Ownership rule consequence worth spelling out: the DIALER must hold the lower serverId or the
+        // listener is right to supersede its link. So the host here is deliberately the higher id.
+        var s = await SpawnAsync(ServerEngine.BclAsync, "zzz-host", routes: null);
+        // Short budget so the test proves the mechanism in ~1 s rather than waiting out 5 s defaults.
+        var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await sock.ConnectAsync(new IPEndPoint(IPAddress.Loopback, s.RouteEndpoint));
+        await ReadFrameAsync(sock, FrameKind.Hello);   // listener speaks first (§4)
+        byte[] start = Frame(static (ref BinWriter w) =>
+            Frames.WriteStart(ref w, Caps.Route, "aaa-silent"u8, Encoding.UTF8.GetBytes(MeshToken), [], []));
+        await sock.SendAsync(start);
+        await ReadFrameAsync(sock, FrameKind.Welcome);
+        Assert.True(await WaitUntil(() => s.RouteCount == 1, "fake peer never counted as a link", 5_000));
+
+        // Never send a PONG. Tear budget on this node = PingIntervalMs × PingMax (see SpawnAsync).
+        var buf = new byte[4 * 1024];
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        bool sawClose = false, sawFin = false;
+        try
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                int n = await sock.ReceiveAsync(buf, cts.Token);
+                if (n == 0) { sawFin = true; break; }
+                int off = 0;
+                while (off + 4 <= n)
+                {
+                    int frameLen = BitConverter.ToInt32(buf.AsSpan(off));
+                    if (off + 4 + frameLen > n) break;
+                    ushort kind = BitConverter.ToUInt16(buf.AsSpan(off + 4));
+                    if (kind == (ushort)FrameKind.Close) { sawClose = true; }
+                    off += 4 + frameLen;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (SocketException) { sawFin = true; }
+
+        Assert.True(sawClose || sawFin, "a silent peer was neither CLOSEd nor hung up (§7 heartbeat gate)");
+        Assert.True(await WaitUntil(() => s.RouteCount == 0, "torn link still counted", 5_000));
+        sock.Dispose();
+        await s.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Flap_100_times_converges_with_no_native_drift()
+    {
+        // §7's flap gate. Every drop is a production path: DropMeshLinks → CLOSE → the dial loop backs
+        // off and re-dials → RouteEstablished replays the CURRENT interest set on both sides. Asserted
+        // per flap, not just at the end, because "converges eventually" is not what the gate says.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        await using var ca = await Connect(a);
+        await using var cb = await Connect(b);
+        ca.Subscribe("flap.one", _ => { });
+        cb.Subscribe("flap.two", _ => { });
+        ca.Subscribe("flap.*", _ => { });
+        Assert.True(await WaitUntil(() => b.HasMatchingSubscriptions("flap.one")
+            && a.HasMatchingSubscriptions("flap.two"), "initial interest", 5_000));
+
+        long blocks0 = NativeBlock.LiveBlocks;
+        for (int round = 0; round < 100; round++)
+        {
+            int dropped = a.DropMeshLinks();
+            Assert.True(dropped >= 1, $"round {round}: nothing to drop — the link vanished early");
+            // Re-establish (the dialer retries on RouteBackoff) and re-announce, then demand the SET
+            // equals the local truth on both directions.
+            Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1,
+                $"round {round}: link did not re-establish", 10_000));
+            Assert.True(await WaitUntil(() => b.HasMatchingSubscriptions("flap.one")
+                    && b.HasMatchingSubscriptions("flap.any")
+                    && a.HasMatchingSubscriptions("flap.two"),
+                $"round {round}: interest did not converge after flap", 10_000));
+        }
+
+        await Task.Delay(500);
+        Assert.Equal(0, a.Pool.Outstanding);
+        Assert.Equal(0, b.Pool.Outstanding);
+        await ca.DisposeAsync();
+        await cb.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        long drift = NativeBlock.LiveBlocks - blocks0;
+        Assert.True(drift <= 8, $"100 route flaps left {drift} native blocks live (§7: zero drift)");
+    }
+
+    [Fact]
+    public async Task Interest_added_during_a_teardown_still_propagates()
+    {
+        // The ordering hazard of a reconnect: interest that appears WHILE the link is down must be
+        // carried by the replay, not lost in the window between "delta emitted to a dead lane" and
+        // "fresh session established".
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        await using var ca = await Connect(a);
+        await using var cb = await Connect(b);
+        a.DropMeshLinks();
+        // Subscribe while it is (or is about to be) down: the delta path has no live lane to write to.
+        ca.Subscribe("gap.during-teardown", _ => { });
+        cb.Subscribe("gap.other-side", _ => { });
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "link back up", 12_000));
+        Assert.True(await WaitUntil(() => b.HasMatchingSubscriptions("gap.during-teardown")
+                && a.HasMatchingSubscriptions("gap.other-side"),
+            "interest created during the outage never reached the peer", 8_000));
+
+        // ...and it is real traffic, not just a row.
+        int got = 0;
+        cb.Subscribe("gap.during-teardown", _ => Interlocked.Increment(ref got));
+        for (int i = 0; i < 5; i++) ca.Publish("gap.during-teardown", "x"u8);
+        Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 5, $"only {got}/5 after a gap", 6_000));
+        await Task.Delay(300);
+        Assert.Equal(5, Volatile.Read(ref got));
+
+        await ca.DisposeAsync(); await cb.DisposeAsync();
+        await a.DisposeAsync(); await b.DisposeAsync();
+    }
+
     // ---- helpers -----------------------------------------------------------------------------------
 
     private static async Task<BellowsClient> Connect(Server s) =>

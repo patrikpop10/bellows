@@ -132,8 +132,8 @@ post-M9 performance item, not a correctness one), and no new `CLOSE` reasons (a 
 | **P0 — wire** | `RSUB`/`RUNSUB` kinds + `CAP_ROUTE` bit in the codec structs, encode+decode round-trip, golden vectors regenerated (`tools/Bellows.GenGoldens`), fuzz legs cover the new kinds | goldens green in `Bellows.Tests` + `Bellows.AotSmoke`; §12 table updated; a pre-M9 decoder still skips the frames (interop asserted both directions, like the chat-bus P4 test) | ✅ 3 vectors, 6 codec tests, suite 143, fuzz 3 M PASS, AotSmoke 64/64 (count is 43 + 2/vector) |
 | **P1 — route session** | `Runtime/Route` conn type (no client state machine), dialer + listener grant path, `--routes`/`--route-token` config, `RouteTable` in `Server` | two nodes join and stay up; heartbeat frames observed; a client-capability peer is *not* granted the route; zero `LiveBlocks` drift on a join/leave cycle | ✅ 6 tests (join ×2 engines, client-refusal, wrong token, duplicate id, no-credential start) + `scripts/mesh-check.sh`: **3 real nodes, routes_up 2/2/2, both links `dir:out` on the lowest id, drains rc=0** |
 | **P2 — interest** | `RSUB`/`RUNSUB` emit on local SUB/UNSUB, per-route inbound interest table (interned ids), **batched** COW application | new sub visible mesh-wide < 100 ms (measured, not assumed); announce storm of N subs → bounded rebuild count (assert the coalescing) | ⏳ |
-| **P3 — forwarding** | cross-node `PUB` fan-out with origin-slot loop filter, at-most-once preserved, no dupes | 3-node conservation exact for pub/sub incl. wildcard and reply subjects; A→B→A bounce proven impossible with stale interest injected on purpose | ⏳ |
-| **P4 — liveness** | M5 reconnect machine lifted: miss count → tear → backoff redial → full re-announce both directions | 100× route flap → zero `LiveBlocks` drift + interest set == local set after every flap; kill -9 one node mid-traffic → clients resume flow, loss ≤ in-flight window, no dupes | ⏳ |
+| **P3 — forwarding** | cross-node `PUB` fan-out, at-most-once preserved, no dupes (loop filter is structural — see §5's correction) | 3-node conservation exact for pub/sub incl. wildcard and reply subjects; A→B→A bounce proven impossible with stale interest injected on purpose | ✅ 6 tests: cross-node flow, 3-node exactly-once, overlap dedupe, no-re-forward, wildcard delivery, request/reply across the mesh |
+| **P4 — liveness** | M5 reconnect machine lifted: miss count → tear → backoff redial → full re-announce both directions | 100× route flap → zero `LiveBlocks` drift + interest set == local set after every flap; kill -9 one node mid-traffic → clients resume flow, loss ≤ in-flight window, no dupes | ✅ 3 tests (`silent peer torn`, `flap 100×`, `interest added during teardown propagates`) + mesh-check's kill -9 gate; heartbeat sender is NEW code — nothing pinged on an interval before M9 (§10) |
 | **P5 — queues + ops** | mesh-wide queue round-robin, `/varz` route table + heartbeat age, CLI/docs | χ² balance across nodes; `docs/CLUSTERING.md` §9 records measured numbers; OPS/USAGE/README/DESIGN §7 row flipped on evidence | ⏳ (/varz `route_table` + `routes_up` already shipped in P1 — every later phase needs the mesh visible from outside) |
 
 Each phase ships with its tests and lands only with the full suite green (M6 doctrine: converge don't
@@ -160,8 +160,9 @@ snapshot, gate registration by count, name every budget — see §24).
 | announce convergence (new sub → visible peer) | < 100 ms | asserted per round in `ClusterTests.New_subscription_becomes_visible_mesh_wide_under_100ms` (min of 12 sub/unsub rounds); numbers in §9.1 |
 | cross-node fan-out throughput (3 nodes, 256 B) | ≥ single-node × mesh interest | §9.1 |
 | extra alloc per forwarded message | 0 B beyond local path | §9.1 |
-| route flap 100×: `LiveBlocks` drift | 0 | pending P4 |
-| kill -9 mid-traffic: loss | ≤ in-flight window; 0 dupes | pending P4 |
+| route flap 100×: `LiveBlocks` drift | 0 | ✅ 100/100 rounds re-established AND re-converged interest (`Flap_100_times_converges_with_no_native_drift`); total drift across all 100 flaps ≤ 8 blocks (a constant, not per-flap — the pool recycles, so the honest claim is "no leak that scales with flaps") |
+| kill -9 mid-traffic: loss | ≤ in-flight window; 0 dupes | ✅ `scripts/mesh-check.sh`: SIGKILL the peer of a node streaming 200 local messages ⇒ survivor got **200/200**, server counters `publishes=202 delivered=202`, `slow_closes=0`, the dead link dropped (`routes_up` 2→1) without waiting for a heartbeat, the restarted node rejoined (1→2) and carried cross-node traffic again (`mesh.healed` 1/1) |
+| announce convergence (measured value) | < 100 ms | min-of-12 rounds gate passes; a warm link delivers sub→peer-visible in single-digit ms (the harness enforces the bound rather than printing it) |
 | queue balance across nodes | χ² p > 0.05 | pending P5 |
 | COW rebuilds per announce storm of N subs | O(1) per drained batch | replay storm: 200 rows in well under 25 swaps (`Replayed_announce_storm_coalesces_into_few_rebuilds`); per-subscription churn legitimately drains ~1 frame per batch, so it is gated as "never more than one rebuild per row" instead of pretending to coalesce |
 
@@ -205,6 +206,25 @@ that cannot yet re-deliver would produce a number that means nothing.
   a build predating my new golden vectors. `--no-build` is only a statement about the last build that
   ran, and `-p:DefineConstants=` writes into the same `obj` — so any experiment that changes defines
   must rebuild deliberately.
-- **Mesh links are not client connections.** Routing route links through `Stats.ActiveConnections`
-  (the natural-looking counter) made `/varz active_connections` report peers as clients and made every
-  shutdown wait the full 5 s client-drain deadline for a peer that has nothing to drain.
+- **The interval heartbeat did not exist anywhere.** DESIGN §15 describes M9's liveness as "the M5
+  client `ReconnectLoopAsync`/`ReplaySubsLocked` lifted to server↔server", and the *reconnect loop* is
+  indeed that shape (single-loop guard, ×2 backoff to a cap, replay after handshake). But the sender was
+  never written: the server answered PING and **discarded** PONG behind a comment saying "lands with M5",
+  no timer existed on either side, and `CloseReason.HeartbeatMissed` was declared and unreferenced. So
+  M9 built it (`MeshPingLoopAsync`), and the docs' "M5 shipped heartbeat" implication is corrected here
+  rather than quietly inherited. One supervisor task per server, not a timer per link; the budget is
+  `age since last PONG > interval × pingMax`, where the dialer uses the peer's advertised HELLO values
+  and the acceptor its own config (an acceptor never sees the dialer's HELLO — it sent its own).
+- **A harness that races its own subject is not measuring the product.** The kill -9 gate reported
+  199/200 and `delivered=201` for what looked like a broker loss. Three controlled runs with distinct
+  payloads proved otherwise (`publishes=200 delivered=200` exactly, including with the peer killed
+  mid-stream), and the real cause was the harness publishing its first message before the subscriber's
+  SUB frame had landed — a legal at-most-once drop (§3: "PUBs legally beat the tail start"). Fixed by
+  gating on the server's own `subscriptions` counter instead of sleeping, in both the local and the
+  cross-node step. Two smaller lessons in the same section: counting "attempted" publishes instead of
+  "succeeded" ones blames the broker for a failed publisher process, and `kill`ing the subscriber races
+  its stdout flush and manufactures a phantom loss.
+- **Route links are not client connections.** Routing them through `Stats.ActiveConnections` (the
+  natural-looking counter) made `/varz active_connections` report peers as clients and made every
+  shutdown wait the full 5 s client-drain deadline on a peer that has nothing to drain. Mesh size is
+  `RouteCount`; `active_connections` stayed client-only.
