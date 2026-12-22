@@ -13,7 +13,8 @@ construction, single native binary, no runtime install.
 **linux-arm64**, win-x64 (~1.5 MB archives), SHA-256 `checksums.txt`, version stamped in-binary
 (`bell --version`) — CI downloads its own published assets and runs them as the gate.
 Previous: M6 hardening (10 k-conn churn ✅, 80 M-iter fuzz ✅, wire-abuse ✅, memory-model review,
-ISA-masked CI matrix — 12-h soak finishing formally) and M5 ops surface. Suite 133/133 incl.
+ISA-masked CI matrix — 12-h soak re-running on the release artifact via `scripts/soak.sh`, closes
+~12:05 Dec-22) and M5 ops surface. Suite 133/133 incl.
 arm64; benchmarks in `docs/BENCHMARKS.md` (best cell 3.85 M deliveries/s exact, gnatsd measured).
 Next: M8 portability matrix → M9 clustering (route mesh + heartbeat liveness) — DESIGN.md §7/§15.
 
@@ -94,7 +95,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | ~~M3~~ ✅ | Router core: COW registry, wildcard trie, queue groups, `MsgBuf` fan-out — 1.56 M deliveries/s achieved |
 | ~~M4~~ ✅ | Backpressure locked; BCL-vs-epoll bake-off + gnatsd yardstick — B16 ADR: BCL default, reactor opt-in (best cell 3.85 M/s exact) |
 | ~~M5~~ ✅ | Ops: `/varz`+`/healthz`, latency histograms, graceful drain, client auto-reconnect, systemd docs — 12-h soak scheduled as M6 entry |
-| M6 🚧 | Hardening: fuzz soak (80 M ✅), 10 k-conn churn ✅, wire abuse ✅, memory-model review ✅, JIT↔AOT interop ✅ — 12-h soak in flight, closes M6 formally |
+| M6 🚧 | Hardening: fuzz soak (80 M ✅), 10 k-conn churn ✅, wire abuse ✅, memory-model review ✅, JIT↔AOT interop ✅ — **12-h soak re-running since 2026-12-22 00:05 on the release artifact (0.1.4+23b84c2)** via `scripts/soak.sh` (first run's evidence died in a `/tmp` wipe; harness is now repo-resident, artifacts in `soak-artifacts/`); gate = RSS slope + drain exit 0, closes ~12:05 |
 | ~~M7~~ ✅ | Releases: tag → AOT binaries ×3 platforms + checksums, CI verifies its own published assets; repo public since Dec-18; `bell --version` stamped — v0.1.0 live |
 | M8 | Portability: AOT across machines — ISA baselines (x86-64 v1/v2/v3, arm64), masked-fallback proofs, `docs/PORTABILITY.md` |
 | M9 | Clustering: NATS-style route mesh — `CAP_ROUTE`, subscription announcements, origin-slot loop filter, route heartbeat PING/PONG + reconnect-and-re-announce (M5 replay state machine, server-grade), mesh-wide queue groups |

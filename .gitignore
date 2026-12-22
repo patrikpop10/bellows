@@ -15,3 +15,5 @@ bench-artifacts/
 bell-*.tar.gz
 bell-*.zip
 bell-*.sha256
+
+soak-artifacts/
