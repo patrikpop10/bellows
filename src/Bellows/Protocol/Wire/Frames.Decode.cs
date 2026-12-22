@@ -53,6 +53,8 @@ public ref struct RsubView
 {
     public RefMode SubjMode; public uint SubjAlias; public ReadOnlySpan<byte> SubjInline;
     public RefMode QueueMode; public uint QueueAlias; public ReadOnlySpan<byte> QueueInline;
+    /// <summary>How many local subscribers this announcement represents (queue-group weighting).</summary>
+    public int MemberCount;
 }
 
 public ref struct PubView
@@ -225,6 +227,7 @@ public static partial class Frames
             SubjAlias = f.SubjAlias,
             QueueMode = (RefMode)f.QueueMode,
             QueueAlias = f.QueueAlias,
+            MemberCount = f.MemberCount,
         };
         CheckRefPair(view.SubjMode, view.SubjAlias, subjectRequired: true, "RSUB subject");
         CheckRefPair(view.QueueMode, view.QueueAlias, subjectRequired: false, "RSUB queue");

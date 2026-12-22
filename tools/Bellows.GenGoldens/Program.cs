@@ -9,7 +9,7 @@ using Bellows.Protocol.Wire;
 var names = new[]
 {
     "hello", "start", "welcome", "ping", "pong", "close", "reg", "reg_queue",
-    "sub", "sub_inline", "unsub", "rsub", "rsub_inline", "runsub",
+    "sub", "sub_inline", "unsub", "rsub", "rsub_weighted", "rsub_inline", "runsub",
     "pub", "pub_empty", "deliver", "optional_unknown",
 };
 

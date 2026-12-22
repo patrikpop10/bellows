@@ -31,6 +31,10 @@ internal sealed class Subscription
     /// Allocated per live link by Server so two links never share a bit; -1 means the fan-out loop
     /// skips the mask entirely — that is the whole non-mesh cost of the feature.</summary>
     public readonly int MeshSlot;
+    /// <summary>Queue-group weight: 1 for a local subscriber, or the number of subscribers a mesh leg
+    /// stands for (carried by RSUB). Read by publishers with a plain volatile access — changing it must
+    /// never require a snapshot rebuild, or every refcount move would cost a COW projection.</summary>
+    public int MeshWeight = 1;
     public int Tail;                     // -1 = unbounded; else remaining deliveries
     public int Active = 1;
 
@@ -59,16 +63,44 @@ internal sealed class QueueGroup
     private Subscription[] _members = [];
     private int _cursor;
 
-    public Subscription? Pick()
+    /// <summary>Round-robin one member. <c>allowRemote=false</c> restricts the choice to local
+    /// subscribers, which M9 needs on the mesh-ingress path: if a forwarded message's group pick lands
+    /// on the row pointing BACK to the origin, the loop filter would mask it and the message would be
+    /// dropped for everyone (measured: 166/200 delivered before this existed). Skipping route members
+    /// instead of masking them keeps "exactly one copy per publish" true across the mesh.</summary>
+    public Subscription? Pick(bool allowRemote = true)
     {
         Subscription[] members = Volatile.Read(ref _members);
         if (members.Length == 0)
             return null;
-        uint start = (uint)Interlocked.Increment(ref _cursor) % (uint)members.Length;
-        for (int k = 0; k < members.Length; k++)
+
+        // Weighted round-robin over ELIGIBLE members. Two separate biases this has to avoid, both
+        // measured rather than guessed: (1) skipping an ineligible member by scanning forward hands it
+        // the next pick too, which produced 89/178 between two peers of the same node; (2) treating a
+        // mesh leg as one subscriber starves the node behind it (533/267 across nodes). So the cursor
+        // advances over total weight, and weights are summed only over members allowed this pass.
+        int total = 0;
+        for (int i = 0; i < members.Length; i++)
         {
-            var s = members[(start + k) % members.Length];
-            if (Volatile.Read(ref s.Active) == 1)
+            var s = members[i];
+            if (Volatile.Read(ref s.Active) != 1)
+                continue;
+            if (!allowRemote && s.MeshSlot >= 0)
+                continue;
+            total += Math.Max(1, Volatile.Read(ref s.MeshWeight));
+        }
+        if (total == 0)
+            return null;
+        int r = (int)((uint)Interlocked.Increment(ref _cursor) % (uint)total);
+        for (int i = 0; i < members.Length; i++)
+        {
+            var s = members[i];
+            if (Volatile.Read(ref s.Active) != 1)
+                continue;
+            if (!allowRemote && s.MeshSlot >= 0)
+                continue;
+            r -= Math.Max(1, Volatile.Read(ref s.MeshWeight));
+            if (r < 0)
                 return s;
         }
         return null;
@@ -452,20 +484,28 @@ internal sealed class Router
         // Batching (DESIGN §13.1, the named risk): this is O(local subs) inside an already O(subs)
         // rebuild, so an inbound announce storm costs one swap per drained frame batch, not per frame
         // — _rebuilds is exactly the counter ClusterTests asserts on.
-        var next = new Dictionary<(string Subject, string? Queue), byte>(_meshInterest.Count);
+        // ABSOLUTE member counts, not presence bits: a queue group growing from 1 to 2 members on this
+        // node must re-announce, or the peer keeps weighting our leg as a single subscriber and the
+        // group's traffic skews 2:1 per node (measured 533/267 before this existed).
+        var next = new Dictionary<(string Subject, string? Queue), int>(_meshInterest.Count);
         foreach (var s in _subs)
         {
             if (s.IsRoute)
                 continue;
             (string, string?) key = (s.SubjectKey, s.QueueKey);
-            next.TryGetValue(key, out byte n);
-            if (n < 255) n++;              // saturating member count: >255 members is still "present"
+            next.TryGetValue(key, out int n);
+            if (n < ushort.MaxValue) n++;   // saturating: "at least this many" is all the peer needs
             next[key] = n;
         }
         List<(string Subject, string? Queue)>? added = null, removed = null;
+        List<(string Subject, string? Queue, int Count)>? resized = null;
         foreach (var (key, n) in next)
-            if (n > 0 && !_meshInterest.ContainsKey(key))
+        {
+            if (!_meshInterest.TryGetValue(key, out int old))
                 (added ??= []).Add(key);
+            else if (old != n)
+                (resized ??= []).Add((key.Subject, key.Queue, n));
+        }
         foreach (var (key, n) in _meshInterest)
             if (n > 0 && !next.ContainsKey(key))
                 (removed ??= []).Add(key);
@@ -477,17 +517,20 @@ internal sealed class Router
         // flap test. So the delta is queued here and FlushMesh() sends it after _write is released.
         if (added is not null)
             foreach (var k in added)
-                _meshPending.Add((true, k.Subject, k.Queue));
+                _meshPending.Add((true, k.Subject, k.Queue, next[(k.Subject, k.Queue)]));
+        if (resized is not null)
+            foreach (var k in resized)
+                _meshPending.Add((true, k.Subject, k.Queue, k.Count));
         if (removed is not null)
             foreach (var k in removed)
-                _meshPending.Add((false, k.Subject, k.Queue));
+                _meshPending.Add((false, k.Subject, k.Queue, 0));
     }
 
     /// <summary>Send the interest deltas accumulated by rebuilds since the last call. MUST be invoked
     /// outside <c>_write</c> (see the lock-order note in PublishLocked).</summary>
     public void FlushMesh()
     {
-        List<(bool Present, string Subject, string? Queue)>? batch = null;
+        List<(bool Present, string Subject, string? Queue, int Count)>? batch = null;
         lock (_write)
         {
             if (_meshPending.Count == 0)
@@ -496,14 +539,14 @@ internal sealed class Router
             _meshPending = [];
         }
         foreach (var op in batch!)
-            _server.AnnounceMesh(op.Present, op.Subject, op.Queue);
+            _server.AnnounceMesh(op.Present, op.Subject, op.Queue, op.Count);
     }
 
     // ---- M9 mesh interest surface -------------------------------------------------------------------
 
     private long _rebuilds;
-    private Dictionary<(string Subject, string? Queue), byte> _meshInterest = [];
-    private List<(bool Present, string Subject, string? Queue)> _meshPending = [];
+    private Dictionary<(string Subject, string? Queue), int> _meshInterest = [];
+    private List<(bool Present, string Subject, string? Queue, int Count)> _meshPending = [];
 
     /// <summary>Snapshot rebuild count — the §13.1 risk made measurable.</summary>
     public long SnapshotRebuilds => Volatile.Read(ref _rebuilds);
@@ -517,10 +560,18 @@ internal sealed class Router
             return [.. _meshInterest.Keys];
     }
 
+    /// <summary>Members behind one (subject, queue) pair on THIS node — the weight a replayed RSUB
+    /// must carry so the peer's leg counts for what it stands for.</summary>
+    public int LocalInterestCount(string subject, string? queue)
+    {
+        lock (_write)
+            return _meshInterest.GetValueOrDefault((subject, queue));
+    }
+
     /// <summary>Apply a drained batch of peer announcements in ONE snapshot swap (§13.1 batching).
     /// Returns the number of rows changed; per-frame Subscribe() would cost N rebuilds for N frames.</summary>
     public int ApplyMeshRows(IDeliveryTarget route, int meshSlot,
-        List<(uint Sid, ulong SubjectId, long[]? Tokens, string SubjectKey, ulong QueueId, byte[]? QueueBytes, string? QueueKey)> rows,
+        List<(uint Sid, ulong SubjectId, long[]? Tokens, string SubjectKey, ulong QueueId, byte[]? QueueBytes, string? QueueKey, int Weight)> rows,
         List<uint> retracted)
     {
         if (rows.Count == 0 && retracted.Count == 0)
@@ -539,8 +590,10 @@ internal sealed class Router
                     }
                 }
                 RemoveCoreLocked(route, r.Sid);
-                _subs.Add(new Subscription(route, r.Sid, r.SubjectId, r.Tokens, r.SubjectKey,
-                    r.QueueId, group, 0, isRoute: true, r.QueueKey, meshSlot));
+                var row = new Subscription(route, r.Sid, r.SubjectId, r.Tokens, r.SubjectKey,
+                    r.QueueId, group, 0, isRoute: true, r.QueueKey, meshSlot);
+                Volatile.Write(ref row.MeshWeight, Math.Max(1, r.Weight));
+                _subs.Add(row);
             }
             foreach (uint sid in retracted)
                 RemoveCoreLocked(route, sid);
@@ -551,6 +604,29 @@ internal sealed class Router
         // rebuild go out without holding _write across the route dispatch.
         FlushMesh();
         return rows.Count + retracted.Count;
+    }
+
+    /// <summary>Re-weight an existing mesh leg when the peer re-announces the same interest with a
+    /// different member count. Deliberately does NOT rebuild the snapshot: the row identity is
+    /// unchanged, publishers read the weight volatile, and a COW swap per refcount move would put
+    /// §13.1's cost back exactly where the batching removed it.</summary>
+    public void UpdateMeshWeight(IDeliveryTarget route, uint sid, int weight)
+    {
+        weight = Math.Max(1, weight);
+        lock (_write)
+        {
+            for (int i = 0; i < _subs.Count; i++)
+            {
+                var s = _subs[i];
+                if (s.Target == route && s.Sid == sid)
+                {
+                    if (Volatile.Read(ref s.MeshWeight) == weight)
+                        return;
+                    Volatile.Write(ref s.MeshWeight, weight);
+                    return;
+                }
+            }
+        }
     }
 
     // ---- reader side -----------------------------------------------------------------------------
@@ -573,39 +649,41 @@ internal sealed class Router
         ulong meshSeen = forwardRoutes ? 0UL : ~0UL;
         RoutingSnapshot snap = Volatile.Read(ref _snap);
         if (snap.Exact.TryGetValue(subjectId, out int blockIdx))
-            DeliverBlock(snap.Blocks[blockIdx], subjectBytes, replyBytes, payload, ref meshSeen);
+            DeliverBlock(snap.Blocks[blockIdx], subjectBytes, replyBytes, payload, ref meshSeen, forwardRoutes);
 
         if (snap.WildRoot is not null && tokens.Length > 0)
-            MatchNode(snap.WildRoot, tokens, 0, subjectBytes, replyBytes, payload, ref meshSeen);
+            MatchNode(snap.WildRoot, tokens, 0, subjectBytes, replyBytes, payload, ref meshSeen, forwardRoutes);
     }
 
     private void MatchNode(WNode node, long[] tokens, int i,
         ReadOnlySpan<byte> subjectBytes, ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload,
-        ref ulong meshSeen)
+        ref ulong meshSeen, bool allowRemote)
     {
         int m = tokens.Length;
         if (node.Gt is not null && i < m)
-            DeliverBlock(node.Gt.Block, subjectBytes, replyBytes, payload, ref meshSeen); // '>' eats ≥1 remaining tokens
+            DeliverBlock(node.Gt.Block, subjectBytes, replyBytes, payload, ref meshSeen, allowRemote); // '>' eats ≥1 tokens
         if (i == m)
         {
-            DeliverBlock(node.Block, subjectBytes, replyBytes, payload, ref meshSeen);
+            DeliverBlock(node.Block, subjectBytes, replyBytes, payload, ref meshSeen, allowRemote);
             return;
         }
         if (node.Star is not null)
-            MatchNode(node.Star, tokens, i + 1, subjectBytes, replyBytes, payload, ref meshSeen);
+            MatchNode(node.Star, tokens, i + 1, subjectBytes, replyBytes, payload, ref meshSeen, allowRemote);
         int idx = Array.IndexOf(node.Keys, tokens[i]);
         if (idx >= 0)
-            MatchNode(node.Kids[idx], tokens, i + 1, subjectBytes, replyBytes, payload, ref meshSeen);
+            MatchNode(node.Kids[idx], tokens, i + 1, subjectBytes, replyBytes, payload, ref meshSeen, allowRemote);
     }
 
     private void DeliverBlock(in SubjectBlock block, ReadOnlySpan<byte> subjectBytes,
-        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, ref ulong meshSeen)
+        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, ref ulong meshSeen, bool allowRemote)
     {
         foreach (var s in block.Plain)
             Deliver(s, subjectBytes, replyBytes, payload, ref meshSeen);
         foreach (var g in block.Groups)
         {
-            var member = g.Pick();
+            // allowRemote=false on the mesh-ingress path: choosing a route member there would be
+            // masked away and the message would vanish instead of reaching a local subscriber.
+            var member = g.Pick(allowRemote);
             if (member is not null)
                 Deliver(member, subjectBytes, replyBytes, payload, ref meshSeen);
         }

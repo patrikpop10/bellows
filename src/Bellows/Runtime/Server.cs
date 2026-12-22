@@ -109,6 +109,20 @@ public sealed class Server : IAsyncDisposable
     {
         get { lock (_routesLock) { int n = 0; foreach (var r in _routes) n += r.InterestRows; return n; } }
     }
+    /// <summary>Rows held for ONE subject across every link — the precise "did a peer tell me about x"
+    /// probe. HasMatchingSubscriptions cannot answer it: a local subscriber on the same subject makes
+    /// that true regardless of the mesh, which is how one of my own tests asserted a tautology and then
+    /// reported an unexplained delivery miss.</summary>
+    public int MeshRowsFor(string subject)
+    {
+        lock (_routesLock)
+        {
+            int n = 0;
+            foreach (Route r in _routes)
+                n += r.CountInterestFor(subject);
+            return n;
+        }
+    }
     /// <summary>(subject, queue) pairs this node has announced outward, summed over live links.</summary>
     public int MeshAnnouncedRows
     {
@@ -421,13 +435,13 @@ public sealed class Server : IAsyncDisposable
     /// <summary>M9 P2 hook: local interest changed → tell every live route. Called outside the router's
     /// writer lock (see Router.FlushMesh) and must never block: Route.Announce only encodes and
     /// enqueues onto that peer's own delivery lane.</summary>
-    internal void AnnounceMesh(bool present, string subject, string? queue)
+    internal void AnnounceMesh(bool present, string subject, string? queue, int count)
     {
         lock (_routesLock)
         {
             foreach (Route r in _routes)
                 if (r.Established)
-                    r.Announce(subject, queue, present);
+                    r.Announce(subject, queue, present, count);
         }
     }
 
@@ -437,8 +451,10 @@ public sealed class Server : IAsyncDisposable
     /// prevent, promoted to server↔server (docs/CLUSTERING.md D6).</summary>
     internal void RouteEstablished(Route route)
     {
+        // Full replay on join/reconnect (D6): absolute counts, so a group of 4 members is announced as
+        // a weight of 4 rather than as presence — the peer's leg must carry the real membership.
         foreach ((string subject, string? queue) in Router.LocalInterest())
-            route.Announce(subject, queue, present: true);
+            route.Announce(subject, queue, present: true, Router.LocalInterestCount(subject, queue));
     }
 
     /// <summary>Mesh introspection (also the P1 test handle): one line per link.</summary>

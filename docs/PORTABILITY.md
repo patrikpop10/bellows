@@ -68,9 +68,10 @@ the CLI's default is v2, AotSmoke's is v3. The harness asserts expectations per 
 pair — collapsing them into one "default level" would have been a silent lie, and it is exactly the
 kind of conflation this matrix exists to catch.
 
-AotSmoke's check count is **43 fixed + 2 per golden vector**, so it is a function of the corpus, not a
-fixed number: this table transcribes the 2026-12-22 run, when the corpus had 15 vectors (58). M9's
-`RSUB`/`RUNSUB` vectors took it to 18 → **64**. A run today prints 64 in every RUN cell; the verdicts
+AotSmoke's check count is **28 fixed + 2 per golden vector** (drift + decode), so it is a function of
+the corpus, not a fixed number: this table transcribes the 2026-12-22 run, when the corpus had 15
+vectors (58). M9's four route vectors (`rsub`, `rsub_weighted`, `rsub_inline`, `runsub`) took it to 19
+→ **66**. A run today prints 64 in every RUN cell; the verdicts
 here are unchanged, and the count derivation is recorded so a future reader does not mistake growth
 for a regression (the reverse mistake also happened once — a stale build made 58 look current).
 

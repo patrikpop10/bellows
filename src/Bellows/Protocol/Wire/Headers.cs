@@ -87,6 +87,14 @@ public partial struct UnsubFixed
 /// docs/CLUSTERING.md D4): route interest is a per-(subject, queue) <em>set</em>, not a
 /// session-scoped stream, so there is no sid to name and re-announcing an existing interest must
 /// not create a second delivery row on the peer. Same ref-mode rules as SUB (§3, §5).
+///
+/// <c>MemberCount</c> is what keeps a mesh-wide queue group FAIR. One peer gets one forwarding leg
+/// (so a message cannot be duplicated), but if that leg counts as a single subscriber, a peer holding
+/// 2 queue members receives half of what a node holding 2 locals does — measured 533/267 across nodes
+/// and 89/178 within one peer. Carrying the count lets the receiver weight the leg by the subscribers
+/// it stands for, restoring a uniform choice over ALL members of the group (NATS' per-subscriber
+/// behavior). This redefines the two reserved bytes of a frame M9 introduced: free to do, because
+/// RSUB/RUNSUB have never shipped, so no deployed peer can be broken by it.
 /// </summary>
 [NativeStruct]
 public partial struct RsubFixed
@@ -95,8 +103,7 @@ public partial struct RsubFixed
     public uint QueueAlias;
     public byte SubjMode;
     public byte QueueMode;
-    public byte Reserved0;
-    public byte Reserved1;
+    public ushort MemberCount;   // subscribers this leg represents; 0 or 1 = one (saturating)
 }
 
 /// <summary>PUB header — the hot path (12 B) + optional inline refs + payload = rest.</summary>

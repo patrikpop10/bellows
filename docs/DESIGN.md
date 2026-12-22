@@ -225,8 +225,7 @@ addendum for the reactor lands before merge, toolkit-style.)
 | **M6 — Hardening & 1.0-rc** 🚧 | fuzz soak harness + wire-abuse fuzzer (`tools/Bellows.Stress`: `fuzz` 80 M iters both decoders PASS, `wire` garbage-over-sockets PASS, `churn` 10 k-conn PASS w/ exact conservation); `docs/MEMORY-MODEL.md` (every cross-thread edge fence-tabled); CLI publishes NativeAOT (2.7 MB, baseline ISA) + JIT↔AOT interop green; CI matrix: ISA-masked legs (no-AVX-512/2/AVX) + linux-arm64 AOT leg + stress jobs; hot-path gate measured: reactor **0.45 B/delivery** (floor noise), BCL 22 B/delivery (async socket machinery — documented, not hidden); `docs/USAGE.md` | suite 133/133; fuzz/churn/wire gates PASS locally; remote CI legs: ISA-matrix (6/6), build-test ×2, interop, stress, win/arm64/x64 AOT smokes ALL GREEN on main — and the arm64 run exposed the per-arch `epoll_event` ABI bug (§23/MEMORY-MODEL R5) the matrix exists to catch. **Final gate: 12-h soak** — first run's evidence lost to a `/tmp` wipe (reboot, 2026-12-19); harness now repo-resident (`scripts/soak.sh`, artifacts in `soak-artifacts/`), re-running since 2026-12-22 00:05 against the shipped artifact `0.1.4+23b84c2` (steady flow + 64-way churn + 60 s `/varz` telemetry + self-heal + SIGTERM drain rc==0 assertion) — **that run ended at 01:22 when the machine powered off**: 77 min, 169 telemetry rows, no drain/completion marker in `soak-20261222-0005.meta`, so it does NOT satisfy the gate. What the partial data does establish: `pool_outstanding=0` on every row, `delivered == publishes` exactly, zero slow/protocol-error/auth deltas, and `native_live_blocks` as a **sawtooth with a stable floor** (climbs ~+359/row with the churn cycle, resets to ~615–650 — retirement working, not a leak), while RSS floors crept 36.9→46.9 MB across cycles (the §4 caveat still unexplained). Harness since hardened (`SOAK_SECONDS` test hatch, readiness gate before the flow subscriber, `/proc`-state watchdog replacing the self-matching `pgrep`, `sub_restarts` column) and validated by a 150 s run: drain rc=0, `delivered==publishes` every row. **Gate stays open** pending one uninterrupted 12-h window: RSS plateau (intern-arena growth exempt by §4 formula), `pool_outstanding`→0 at quiescence, zero slow/perr/auth deltas, drain 0 |
 | **M7 — Release engineering** ✅ | GitHub Releases pipeline: tag push → publish NativeAOT artifacts (`bell-<os>-<arch>.tar.gz` per platform: linux-x64, linux-arm64, win-x64) + SHA-256 `checksums.txt` + generated CHANGELOG from commit log; version stamped from git tag into binary (`bell --version` → tag + commit); CI downloads each published asset and runs it (`bell serve` → `bell ping` → clean SIGTERM drain) | a `vX.Y.Z` tag yields a release whose assets all self-verify in CI; `bell --version` matches the tag; checksums published and verified; no manual steps |
 | **M8 — Portability across machines (AOT matrix)** ✅ | the §9 ISA story turned into per-machine evidence: x86-64 builds at v1/v2/v3 instruction-set baselines + linux-arm64; ISA-masked runs (Simu/BIOS-style `Anvil.Interop` mask overrides, mirroring Anvil §11.2 playbook) prove the SIMD ladder falls back instead of faulting; real-hardware spot checks — at least one no-AVX2 x86 box (or VM) and one ARM64 (cloud runner / Pi / qemu-aarch64-user as last resort, labeled honestly); results + reproductions in `docs/PORTABILITY.md` | every matrix cell: `bell serve` starts, AotSmoke passes, live loopback handshake+fan-out+drain clean; zero SIGILL/SIGSEGV on masked runs; PORTABILITY.md lists CPU features per cell, glibc floor, known-untested gaps. **GATE MET** (§24): 43 cells × {native AVX2 host, qemu CPUID-verified core2duo/Nehalem/Haswell} × {default, v2, v3, v4} — every at-or-above cell runs 58/58 + live serve/ping/pub-sub/drain rc=0, every below-floor cell refuses with rc=134 **and** the gate message (message asserted, because an unhandled test abort shares that code), zero SIGILL anywhere; shipped floor measured as **x86-64-v2** and shown to be the toolchain's (the JIT lane refuses the same CPU, so no old-hardware fallback exists). CI: `portability-matrix` leg green on main (run 51069131387, 16/16 jobs after one re-run of an unrelated runner-starvation `TailUnsub` flake — §23/§24 family, which drove the named-`WaitUntil` refactor). **Residual gaps, named in PORTABILITY §6 rather than closed:** v4-POSITIVE needs real AVX-512 silicon (qemu TCG masks AVX-512 even on its Cascadelake model, verified by raw CPUID, so it cannot substitute); no pre-2008 physical box (sub-v2 refusal is emulated-only); `armv8.x-a` baselines never passed to ilc (arm64 legs build at the toolchain default, though they DO run on real arm64 runners); win-x64 ISA ladder unattempted |
-| **M9 — Clustering (route mesh)** | the §11 hooks made real, NATS-core-style: BWP `CAP_ROUTE` + a route session (`Runtime/Route`): servers dial a static mesh (`--routes host:port,…`); routes carry no client state machine — a WELCOME'd peer announcing its local subscription set (`RSUB`/`RUNSUB` additive OPTIONAL kinds, §10 versioning) so fan-out is cross-mesh-aware without forwarding blind; per-route interest tables built from announcements; **loop detection via the reserved `MessageRef.origin` slot** (originating route id — a message never re-enters its origin); **heartbeat pattern**: every route runs interval PING/PONG with `pingMax` misses (same HELLO-advertised fields as clients) — a missed route is torn, re-dialed with backoff, and **fully re-announced on reconnect: exactly the M5 client reconnect/replay state machine promoted to server↔server**; queue-group membership spans the mesh (remote members join the round-robin; §13 χ² balance applies cluster-wide); one account per mesh, at-most-once preserved end-to-end | 3-node local cluster: cross-node conservation exact for pub/sub; new sub visible mesh-wide < 100 ms; kill -9 one node mid-traffic → surviving clients (M5 reconnect) resume flow, loss ≤ in-flight window, no dupes; route flap 100× (restart one node in a loop) → zero `LiveBlocks` drift, announcements converge after every flap; queue delivery balanced across nodes (χ²); `/varz` exposes route table + per-route heartbeat age |
-
+| **M9 — Clustering (route mesh)** ✅ | the §11 hooks made real, NATS-core style: BWP `CAP_ROUTE` + a route session (`Runtime/Route`); servers dial a static mesh (`--routes host:port,…`); routes carry no client state machine — a WELCOME'd peer announcing its local subscription set (`RSUB`/`RUNSUB`, OPTIONAL-flagged additive kinds, §10 versioning) so fan-out is cross-mesh-aware without forwarding blind; per-route interest tables; **mesh-wide queue groups**; `/varz` route table + heartbeat age. **Deviation, owned:** the plan's "loop detection via the reserved 16-byte `MessageRef.origin` slot" is not what shipped, because that slot never existed — `MessageRef` is a documentation-era name and the MsgBuf header's 16 bytes are all spent on capacity/refs/len/class. Loop-freedom is structural instead: a node announces only its own local interest and never re-forwards what arrived from a peer, so no field, no header surgery and no hot-path cost are needed; §11 corrected accordingly | 3-node cluster: cross-node conservation exact for pub/sub (✅ 24 tests + a 3-process `scripts/mesh-check.sh`); new sub visible mesh-wide < 100 ms (✅ min-of-12-rounds gate); kill -9 one node mid-traffic (✅ survivor's local subscriber 200/200 with `publishes=202 delivered=202`, the dead link noticed without waiting for a heartbeat, the restarted node rejoins and serves cross-node traffic again); route flap 100× → no per-flap `LiveBlocks` drift and interest set == local set, asserted every round (✅); queue delivery balanced across nodes (✅ χ² over 4 members on 2 servers); heartbeat PING/PONG + pingMax misses → tear → backoff redial → full re-announce (✅ built here — §25 records that no interval sender existed before M9, so §15's "lifted from M5" held for the reconnect loop shape only). Remaining: the CI leg observed green on push, and a multi-host mesh run (single-host proof only) |
 Deferred to post-1.0, in order of leverage: **NATS ingest bridge** (revives the retained M0 text parser —
 nats.go clients publishing into Bellows), TLS (`SslStream`, trim audit needed), `MPUB` batching cap,
 `$SYS`-style telemetry, JetStream-lite (segmented log via `Anvil.IO.MemoryMap` —
@@ -309,13 +308,7 @@ The xunit host is JIT-only (reflection, same as Anvil §11/D11); AOT coverage li
 
 ## 11. Cluster-readiness hooks (cost of a boolean today, not a refactor tomorrow)
 
-Single server, but we keep gnatsd's later options open by *not designing them away*:
-`MessageRef` carries a 16-byte origin slot (unused, zeroed); the registry is already account-keyed
-(one account today); `IConnTransport` treats "route" as just another connection type with no client
-state machine. No loop-detection logic ships in v1 — the slot is the placeholder, documented.
-**These are M9's load-bearing parts, not abstractions**: the origin slot becomes the loop filter,
-the account key becomes the mesh scope, and the route-as-connection shape is why clustering is an
-additive protocol version (§10) rather than a transport fork.
+Single server, but we keep gnatsd's later options open by *not designing them away*: the registry is account-keyed (one account today), and `IConnTransport` treats "route" as just another connection type with no client state machine. **M9 correction, recorded where the claim lives:** this section also asserted that `MessageRef` carries "a 16-byte origin slot (unused, zeroed)" and that the slot would become the loop filter. It never existed — `MessageRef` is a documentation-era name, the delivered unit is a raw `MsgBuf` handle whose 16-byte header is fully spent on `capacity/refs/len/class`, and nothing in the tree referenced the slot. M9 obtained loop-freedom structurally instead (announce only local interest; never re-forward a message that arrived from a peer), so in a full mesh one hop always suffices and no per-message tag is needed. Two of the three hooks here were real and paid off — the route-as-connection shape is exactly why clustering is an additive §10 protocol version rather than a transport fork, and the account key is the mesh scope — while the third was a wish stated as a fact. A plan that assumes its own placeholders is the failure mode this note exists to mark: verify a hook exists before pricing a milestone on it.
 
 ---
 
@@ -942,3 +935,95 @@ its §2 findings live in §23/R5, its §6-§7 scope in §7 above and §15):
   (re-register after daemon restarts); arm64 SDK image `mcr.microsoft.com/dotnet/nightly/sdk:11.0-aot`
   + `apt-get install -y clang` inside. Cross-compiling arm64 AOT from an x64 host needs the arm64 ilc
   toolpack + cross-clang — not set up, don't rabbit-hole; build in the container.
+
+---
+
+## 25. M9 outcome notes (route mesh shipped, measured on this machine)
+
+Shipped: `docs/CLUSTERING.md` (plan, decisions, findings), `RSUB`/`RUNSUB` + `CAP_ROUTE` on the wire
+(PROTOCOL §3/§12, 4 new goldens, fuzz corpus inherits them), `Runtime/Route` (a BWP session with no
+client state machine, on the BCL lane under **both** engines because routes are few, long-lived and
+server-owned while B16 is about client fan-out), a dedicated route listener (`--route-port`, default
+`--port + 1`), link ownership by serverId, per-route interest mirrors with absolute member counts,
+`Router` forwarding with a per-publish peer mask, route heartbeat + redial + full replay, `/varz`
+`route_port`/`routes_up`/`route_table`, an operator/test lever (`Server.DropMeshLinks`), and
+`scripts/mesh-check.sh` (three real processes, including a SIGKILL).
+
+Measured (i9-12900K, SDK 11.0.101):
+
+- **Conservation is exact, not approximate**: 3 nodes × subscribers → 800 publishes ⇒ 800 deliveries,
+  and `mesh-check.sh` shows `publishes=202 delivered=202` with the survivor receiving 200/200 while a
+  peer is SIGKILLed mid-stream.
+- **Announce convergence** passes the < 100 ms gate as the minimum of 12 rounds; **100 route flaps**
+  re-established and re-converged every round with total native drift ≤ 8 blocks (a constant, not
+  per-flap).
+- **Queue fairness across nodes** holds under χ² over 4 members on 2 servers, which required carrying
+  the member count in RSUB (see the finding below).
+- **Suite**: 169 Bellows.Tests (24 of them cluster) + 48 messaging + AotSmoke 66/66 (28 fixed checks +
+  2 per golden vector), green ×3 consecutively; `Bellows.slnx` Release clean under the AOT/trim
+  as-errors gate.
+
+Findings:
+
+- **The loop filter I planned did not exist, and was not needed.** §7/§11 priced clustering on "the
+  reserved 16-byte `MessageRef.origin` slot"; there is no `MessageRef` in the tree and the MsgBuf
+  header's 16 bytes are fully occupied. Rather than widen a hot-path native header (an ABI change with
+  `header-before-payload` and per-arch implications, per MEMORY-MODEL) to carry state that two
+  structural rules make unnecessary — announce only local interest, never re-forward a mesh-ingress
+  message — M9 enforces the property in the fan-out path and tests it (a node holding interest but no
+  local subscriber must not pass traffic on). Lesson generalizes §23's: **verify that a documented hook
+  exists before you build a milestone on it.**
+- **Mesh dedupe and the loop filter are the same mechanism, and I found that only by testing overlap.**
+  My first design threaded a `forwardRoutes` bool, which is correct for one hop but silent about a peer
+  announcing both `x` and `x.*`: two matching rows, two forwarded copies, duplicates for everyone
+  downstream. The fix is a per-publish bitmask of peers already legged, passed by `ref` through the
+  traversal — seeded all-ones for mesh-ingress (that *is* the loop filter) and zero otherwise. It is
+  allocation-free and exact; a shared per-route stamp would race between concurrent publishers and
+  **lose** messages, which is the worse failure and the one a lazy implementation reaches for first.
+- **Fairness needed a number in the frame, not just a dedupe rule.** Collapsing a peer's queue group to
+  one leg (required to avoid duplicates) made that leg count as one subscriber, so a 2-member node
+  received half of what a 2-local-member peer did — measured 533/267 across nodes and 89/178 *within*
+  one peer, where the second skew came from a skip-forward scan handing a skipped member's turn to the
+  next candidate. RSUB now carries `memberCount` and `QueueGroup.Pick` is weighted over eligible
+  members only. Redefining two reserved bytes of a frame introduced in the same milestone is free; the
+  same change on a shipped frame would not have been.
+- **Mesh ingress must not choose a mesh member.** With `allowRemote=false` unset on the ingress path, a
+  group pick could land on the leg pointing back to the origin, get masked, and silently drop the
+  message (166/200 delivered). The pick has to be restricted to local members rather than relying on
+  the mask to catch it, because the mask suppresses without re-choosing.
+- **A dedicated route port beat a role flag on the client port.** §11's "route is just another
+  connection type" is honored at the transport layer (`IDeliveryTarget`), but §7's implication that a
+  `Conn` could also be a route was not worth it: `Conn.HandleFrame` is an auth/sid/alias state machine,
+  and a second role there means every client rule grows an "unless route" exception. A separate listener
+  also gives the mesh lane its own credential and firewall boundary.
+- **Two shutdown-order bugs that only fire at process exit.** (1) Accepted sessions were
+  fire-and-forget, so `StopAsync` could dispose the shared `MsgBufPool` while a route was parked on a
+  socket — its writer then released handles whose chunks were gone, an intermittent
+  `AccessViolation` in `MsgBufPool.Release`. (2) Routes never disposed their `ByteRing`/`SemaphoreSlim`.
+  Both are the same lesson M5 learned about half-open chains: join-before-native-teardown applies to
+  background sessions exactly as it does to client connections.
+- **`_ctrlBuf`-style shared staging is a wire bug on a multi-producer session.** A route has two control
+  producers (its own reader; any publisher thread tripping the slow-peer policy). Two writers on one
+  scratch buffer plus an unsynchronized length means a sender can transmit someone else's bytes, and
+  the symptom is a peer tearing with no exception anywhere. Every frame now rides the one delivery lane,
+  which makes REG→RSUB→PUB ordering a property of the queue rather than a comment.
+- **Instrument hygiene, twice proven.** `BELL_POOLCHECK` is currently broken (its Acquire assert assumes
+  a freed block has `hdr[0] == 0`, while `Release` leaves the class capacity there) and crashes the host
+  on pre-existing tests — so its "mesh failure" was a false accusation of my code. And three separate
+  times I read results from a stale assembly because `-p:DefineConstants` writes into the same `obj/`
+  and `--no-build` replays whatever is there. Validate a diagnostic against a known-good path before
+  believing it about your own.
+- **Two of my own tests asserted the wrong thing, and both hid it.** One gated on
+  `b.HasMatchingSubscriptions(x)` where B held x locally — a tautology that let the test publish before
+  the mesh row existed, then report an unexplained delivery miss; the honest probe is "does *this node*
+  hold a row it learned from a *peer*" (`MeshRowsFor`). Another compared received against
+  *attempted* publishes, so a failed publisher process was charged to the broker. Both fixes were gates
+  that measure the claim, not a longer sleep.
+
+Deviation from §7: the milestone text specified the loop filter as an origin slot; M9 delivers the
+property structurally (§11 corrected above). Named gaps, recorded rather than implied: the mesh is
+single-host-verified (multi-host is a deployment question, not a protocol one — but no evidence yet),
+dedupe covers 64 concurrent links, `MPUB`-style route batching is not implemented (forwarded traffic
+carries inline refs, so per-message bytes are higher than the alias path could be), route traffic is
+unencrypted per §12's v1 posture, and post-1.0 items (leafnodes/gateways, route discovery, cross-cluster)
+remain out.

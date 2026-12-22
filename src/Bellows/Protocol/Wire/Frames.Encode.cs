@@ -173,7 +173,8 @@ public static partial class Frames
     /// because a pre-M9 peer must skip it by rule (§2) rather than close the connection: that is the
     /// whole reason clustering is additive. Subject is required, queue optional (empty = plain sub).
     /// </summary>
-    public static void WriteRsub(ref BinWriter w, FrameKind kind, in SubjectRef subject, in SubjectRef queue)
+    public static void WriteRsub(ref BinWriter w, FrameKind kind, in SubjectRef subject, in SubjectRef queue,
+        int memberCount = 1)
     {
         if (kind is not (FrameKind.Rsub or FrameKind.Runsub))
             throw new ArgumentException("kind must be Rsub or Runsub", nameof(kind));
@@ -187,6 +188,9 @@ public static partial class Frames
             QueueAlias = queue.Alias,
             SubjMode = (byte)subject.Mode,
             QueueMode = (byte)queue.Mode,
+            // Saturating: a group larger than u16 is still "at least this heavy", which is all the
+            // receiver's weighting needs; overflowing to 0 would silently starve the peer entirely.
+            MemberCount = memberCount > ushort.MaxValue ? ushort.MaxValue : (ushort)Math.Max(0, memberCount),
         }.WriteTo(ref w);
         WriteInline(ref w, subject);
         WriteInline(ref w, queue);

@@ -703,23 +703,129 @@ public class ClusterTests
         await using var cb = await Connect(b);
         a.DropMeshLinks();
         // Subscribe while it is (or is about to be) down: the delta path has no live lane to write to.
-        ca.Subscribe("gap.during-teardown", _ => { });
-        cb.Subscribe("gap.other-side", _ => { });
-        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "link back up", 12_000));
-        Assert.True(await WaitUntil(() => b.HasMatchingSubscriptions("gap.during-teardown")
-                && a.HasMatchingSubscriptions("gap.other-side"),
-            "interest created during the outage never reached the peer", 8_000));
+        // A holds "gap.a-only", B holds "gap.b-only" — so the ROWS must appear on the OTHER side.
+        // (My first version asserted a.rows(gap.during-teardown), i.e. rows for a subject only A holds
+        // locally: zero is the CORRECT answer there, so the test was asserting the wrong direction and
+        // "failed" for 20 s on a healthy broker.)
+        ca.Subscribe("gap.a-only", _ => { });
+        cb.Subscribe("gap.b-only", _ => { });
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "link back up", 25_000));
+        // Gate on what must CROSS the mesh, never on local truth: HasMatchingSubscriptions(x) is
+        // trivially true where x is subscribed locally, which proves nothing about the mesh.
+        Assert.True(await WaitUntil(() => b.MeshRowsFor("gap.a-only") >= 1
+                && a.MeshRowsFor("gap.b-only") >= 1,
+            $"replay did not restore both directions: b.rows(gap.a-only)={b.MeshRowsFor("gap.a-only")} " +
+            $"a.rows(gap.b-only)={a.MeshRowsFor("gap.b-only")}",
+            20_000));
 
-        // ...and it is real traffic, not just a row.
+        // ...and it carries real traffic: a subscriber on B for a subject published on A, with the
+        // interest having come into existence while the link was down.
         int got = 0;
-        cb.Subscribe("gap.during-teardown", _ => Interlocked.Increment(ref got));
-        for (int i = 0; i < 5; i++) ca.Publish("gap.during-teardown", "x"u8);
-        Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 5, $"only {got}/5 after a gap", 6_000));
+        cb.Subscribe("gap.b-only", _ => Interlocked.Increment(ref got));
+        await Task.Delay(300);
+        for (int i = 0; i < 5; i++) ca.Publish("gap.b-only", "x"u8);
+        Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 5, $"only {got}/5 after a gap", 12_000));
         await Task.Delay(300);
         Assert.Equal(5, Volatile.Read(ref got));
+        Assert.Equal(0, a.Pool.Outstanding);
+        Assert.Equal(0, b.Pool.Outstanding);
 
         await ca.DisposeAsync(); await cb.DisposeAsync();
         await a.DisposeAsync(); await b.DisposeAsync();
+    }
+
+    // ---- M9 P5: mesh-wide queue groups ----------------------------------------------------------------
+
+    [Fact]
+    public async Task Queue_group_spans_the_mesh_and_delivers_exactly_once()
+    {
+        // The real test of "queue groups become mesh-wide": members on BOTH nodes must join one
+        // round-robin, so a publish produces exactly ONE copy total — not one per node, not one per
+        // remote member. This is where a naive design (announce per member) duplicates, and where a
+        // per-node-only design silently delivers to the far side's members twice.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        const int msgs = 800;
+        int[] got = new int[4];
+        var clients = new List<BellowsClient>();
+        for (int i = 0; i < 2; i++)   // two members on A
+        {
+            var c = await Connect(a);
+            int slot = i;
+            c.Subscribe("q.jobs", _ => Interlocked.Increment(ref got[slot]), "workers");
+            clients.Add(c);
+        }
+        for (int i = 0; i < 2; i++)   // two members on B, reached only through the mesh
+        {
+            var c = await Connect(b);
+            int slot = 2 + i;
+            c.Subscribe("q.jobs", _ => Interlocked.Increment(ref got[slot]), "workers");
+            clients.Add(c);
+        }
+        // One mesh row per peer, not two: the egress mirror refcounts (queue_once test), so A holds
+        // exactly one route leg for B's group.
+        Assert.True(await WaitUntil(() => a.MeshInterestRows >= 1 && a.LiveSubscriptions >= 3,
+            $"group did not merge: rows={a.MeshInterestRows} live={a.LiveSubscriptions}", 6_000));
+
+        await using var pub = await Connect(a);
+        for (int i = 0; i < msgs; i++)
+            pub.Publish("q.jobs", "j"u8);
+
+        Assert.True(await WaitUntil(() => got.Sum() >= msgs,
+            $"conservation short: {got.Sum()}/{msgs}", 20_000));
+        await Task.Delay(600);
+        Assert.Equal(msgs, got.Sum());               // exactly once per publish — across the whole mesh
+        Assert.True(got[0] > 0 && got[1] > 0 && got[2] > 0 && got[3] > 0,
+            $"a member starved across the mesh: [{string.Join(",", got)}]");
+
+        // χ² goodness-of-fit against uniform, df = 3 ⇒ p > 0.05 needs χ² < 7.815. Balance is a
+        // FAIRNESS claim, so it gets a statistical gate rather than a "looks even" comment.
+        double e = (double)msgs / got.Length;
+        double chi = got.Sum(g => (g - e) * (g - e) / e);
+        Assert.True(chi < 7.815, $"queue balance across mesh members is skewed: χ²={chi:F1} counts=[{string.Join(",", got)}]");
+
+        foreach (var c in clients)
+            await c.DisposeAsync();
+        await pub.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A_remote_member_leaving_keeps_the_group_serving()
+    {
+        // Unsubscribing on the far side must retract the mesh row (RUNSUB) so the near side stops
+        // forwarding into an empty group — otherwise publishes keep crossing the mesh and vanish, which
+        // is a silent loss indistinguishable from a broker bug from the outside.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        await using var ca = await Connect(a);
+        await using var cb = await Connect(b);
+        int local = 0, remote = 0;
+        ca.Subscribe("q.leave", _ => Interlocked.Increment(ref local), "g");
+        uint sid = cb.Subscribe("q.leave", _ => Interlocked.Increment(ref remote), "g");
+        Assert.True(await WaitUntil(() => a.MeshInterestRows >= 1, "remote member never announced", 5_000));
+
+        for (int i = 0; i < 40; i++) ca.Publish("q.leave", "x"u8);
+        Assert.True(await WaitUntil(() => local + remote >= 40, $"short before leave: {local}/{remote}", 8_000));
+        Assert.True(remote > 0, "the remote member never got a turn");
+
+        cb.Unsubscribe(sid);
+        Assert.True(await WaitUntil(() => a.MeshInterestRows == 0,
+            "RUNSUB never reached the publisher node after the far member left", 6_000));
+        int before = local + remote;
+        for (int i = 0; i < 40; i++) ca.Publish("q.leave", "y"u8);
+        Assert.True(await WaitUntil(() => local >= 40, $"local starved after the peer left: {local}", 8_000));
+        Assert.Equal(before + 40, local + remote);   // nothing new landed on the departed member
+
+        await ca.DisposeAsync();
+        await cb.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
     }
 
     // ---- helpers -----------------------------------------------------------------------------------

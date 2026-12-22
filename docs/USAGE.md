@@ -187,3 +187,41 @@ Rules that matter:
   `IlcArg` lines) — justified in `docs/MESSAGING.md` §9.
 - Side-by-side samples: `examples/chat` (raw client) vs `examples/chat-bus` (typed bus) — same
   wire, half the lines.
+
+## 6. The mesh, from a client's seat (M9)
+
+**Nothing in the client API changes.** A cluster is servers, not a client feature: you connect to one
+node's client port and the mesh behind it is invisible. What clustering changes is what a few
+guarantees *mean*, so they are spelled out here rather than discovered under load:
+
+- **Subscriptions are mesh-wide.** A subscriber anywhere in the cluster receives a publish made
+  anywhere else, when the subject matches. Interest converges in milliseconds (gate: < 100 ms,
+  measured as the minimum over repeated rounds — a single-sample latency assert is a flake with a
+  number attached).
+- **Queue groups span nodes.** `queue: "workers"` members on different servers join the same
+  round-robin, so one message goes to exactly one member cluster-wide — and a remote member counts as
+  the real membership behind its leg, not as one anonymous hop (that weighting is what keeps a
+  2-worker node from receiving half of what a 2-local-worker node does).
+- **At-most-once is now end-to-end.** A message can be lost at a mesh hop (a peer being torn down, a
+  slow-peer close) exactly as it can be lost to a slow client. Nothing is queued, retried, or replayed
+  by the broker, and `delivered` counts legs a node enqueued — not legs an application saw.
+- **No ordering across nodes.** Per-connection order holds; cluster-wide order does not exist.
+- **Reply subjects work across the mesh** with no special handling: your `_INBOX` is just another
+  subscription, announced like any other, so a service on the far side can answer it.
+- **Publishes still throw while *your* link is down** (unchanged from §1), and a publish that succeeds
+  is delivered as far as the mesh knew the interest at that moment.
+
+```csharp
+// A service on node B answers a request published on node A — no client-side change at all:
+await using var svc = await BellowsClient.ConnectAsync(new IPEndPoint(bHost, 4222), opts);
+svc.Subscribe("svc.echo", m => svc.Publish(m.ReplyTo!, m.Payload));
+
+// One queue group, members on two servers:
+await using var w1 = await BellowsClient.ConnectAsync(new IPEndPoint(aHost, 4222), opts);
+await using var w2 = await BellowsClient.ConnectAsync(new IPEndPoint(bHost, 4222), opts);
+w1.Subscribe("jobs.>", OnJob, queue: "workers");
+w2.Subscribe("jobs.>", OnJob, queue: "workers");   // same group, different node
+```
+
+Server-side setup, link ownership, and `/varz` route fields: `docs/OPS.md §8`. Design, decisions, and
+measurements: `docs/CLUSTERING.md`.

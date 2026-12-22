@@ -15,7 +15,14 @@ construction, single native binary, no runtime install.
 them as the gate. M8 ✅ — the ISA ladder is built and **executed** at every x86-64 baseline on real
 and CPUID-verified qemu-masked CPUs (43/43 cells green, 58/58 AotSmoke per RUN cell, zero SIGILL,
 refusals verified by message not just exit code; `docs/PORTABILITY.md`), and the new
-`portability-matrix` CI leg is green on main. M6 🚧 — hardening is otherwise done (10 k-conn churn ✅, 80 M-iter fuzz ✅,
+`portability-matrix` CI leg is green on main.
+M9 ✅ — clustering: a static route mesh over `CAP_ROUTE`. Interest is announced (`RSUB`/`RUNSUB`,
+OPTIONAL-flagged so an old node skips them instead of closing), forwarded traffic is a plain `PUB`, and
+loop-freedom is structural — a node announces only its own local subscriptions and never re-forwards
+what arrived from a peer — so the "origin slot" the plan assumed was never needed (it also never
+existed in the code: `docs/CLUSTERING.md §5`). 24 cluster tests + `scripts/mesh-check.sh` prove links
+form exactly-once per pair, cross-node delivery is exact, queue groups span nodes with balanced
+weights, 100 flaps converge with no native drift, and a SIGKILLed node leaves the survivor at 200/200. M6 🚧 — hardening is otherwise done (10 k-conn churn ✅, 80 M-iter fuzz ✅,
 wire-abuse ✅, memory-model review ✅, ISA-masked CI matrix ✅) but its final 12-h soak gate is
 **still open**: the run started 2026-12-22 00:05 on artifact `0.1.4+23b84c2` ended at 01:22 when the
 machine powered off (77 min, 169 telemetry rows — no drain/completion marker in
@@ -23,10 +30,13 @@ machine powered off (77 min, 169 telemetry rows — no drain/completion marker i
 `pool_outstanding=0` on every row, `delivered==publishes` exactly, zero slow/protocol-error closes,
 `native_live_blocks` a **sawtooth with a stable floor** (resets to ~615–650, i.e. churn retirement
 working, not a leak) — while RSS floors crept 36.9→46.9 MB across cycles, the same unexplained creep
-the handover flagged. Suite 137 + 48 messaging, green ×3; benchmarks in `docs/BENCHMARKS.md`
+the handover flagged. Suite 169 + 48 messaging, green ×3; benchmarks in `docs/BENCHMARKS.md`
 (best cell 3.85 M deliveries/s exact, gnatsd measured).
-Next: M9 clustering (route mesh + heartbeat liveness, DESIGN §15); M6's 12-h soak gate remains the
-only open hardening item (needs an uninterrupted powered window).
+Next: post-1.0 backlog (NATS ingest bridge, TLS, `MPUB`, JetStream-lite — DESIGN §7 tail). Open
+non-code items: M6's 12-h soak still needs one uninterrupted powered window (`scripts/soak.sh`,
+harness hardened and validated in M9), and M9's named gaps in `docs/PORTABILITY.md`-style honesty:
+real-AVX-512 hardware for the v4-positive cell, and a multi-host mesh run (the suite proves a 3-node
+mesh on one host).
 
 ## Quick start
 
@@ -35,7 +45,7 @@ dotnet build Bellows.slnx -c Release
 dotnet test tests/Bellows.Tests -c Release            # 137 tests, both engines, live loopback
 dotnet test tests/Bellows.Messaging.Tests -c Release  # 48 tests, typed bus over the raw client
 dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && \
-  ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 64/64 incl. epoll engine
+  ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 66/66 incl. epoll engine
 ```
 
 ### Installing on a fresh machine (no build)
@@ -93,12 +103,14 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `tools/Bellows.Stress` | hardening harness: `churn` (10 k-conn), `fuzz` (both decoders, seeded), `wire` (socket abuse) | ✅ M6 |
 | `examples/chat` | ~90-line console chat over the raw client — connect/publish/subscribe/rooms/liveness dogfood | ✅ M8 |
 | `examples/chat-bus` | the same chat on `Bellows.Messaging` — [Message] records + consumers + fluent registration | ✅ P4 |
-| `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** (SUB registration count-gated, waits named — M8) | ✅ 64/64 (43 fixed checks + **2 per golden vector**, so the count moves when the wire does) |
+| `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** (SUB registration count-gated, waits named — M8) | ✅ 66/66 (28 fixed checks + **2 per golden vector**, so the count moves when the wire does) |
 | `bench/` | BDN harness + WireBench | ✅ M1 |
 | `docs/BENCHMARKS.md` | M4 bake-off tables (engine matrix, ingest ceilings, gnatsd yardstick, freeze postmortem map) | ✅ M4 |
 | `docs/OPS.md` | deployment: config, systemd, health/metrics semantics, memory bound, drain/failover | ✅ M5 |
 | `docs/USAGE.md` | client SDK + CLI guide (subscribe/publish/request/reconnect semantics) | ✅ M6 |
 | `docs/MESSAGING.md` | Bellows.Messaging plan: typed bus + `[Message]` source-gen over the raw client (P0–P4 ✅, CI legs live) | ✅ M10 |
+| `docs/CLUSTERING.md` | M9 plan + record: route wire (RSUB/RUNSUB), link ownership, interest/forwarding semantics, measurements, **named gaps** | ✅ M9 |
+| `scripts/mesh-check.sh` | 3 real `bell serve` processes: links form 2/2/2, cross-node delivery exact, SIGKILL a node → survivor 200/200 → mesh heals → drains rc=0 | ✅ M9 |
 | `docs/MEMORY-MODEL.md` | app-level fence tables: every cross-thread edge, both engines (M6 review) | ✅ M6 |
 | `docs/PORTABILITY.md` | M8: measured CPU floors per cell, masked-CPU proof the SIMD ladder falls back, refusal semantics, **named untested gaps** | ✅ M8 |
 | `scripts/portability-matrix.sh` | the M8 harness — builds every x86-64 baseline, RUN-or-REFUSE on real + qemu-masked CPUs (43 cells, CI-gated) | ✅ M8 |
@@ -116,7 +128,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | M6 🚧 | Hardening: fuzz soak (80 M ✅), 10 k-conn churn ✅, wire abuse ✅, memory-model review ✅, JIT↔AOT interop ✅ — **12-h soak gate still open**: the run started 2026-12-22 00:05 on the release artifact (`0.1.4+23b84c2`) ended at 01:22 when the machine powered off, 77 min / 169 rows, no drain marker (`soak-artifacts/`). Partial evidence is clean where it is measurable (`pool_outstanding=0` every row, `delivered==publishes`, zero slow/perr, `native_live_blocks` sawtooth with a stable ~615–650 floor), RSS floor still creeping 36.9→46.9 MB. Harness is repo-resident (`scripts/soak.sh`, artifacts in `soak-artifacts/`) after the first run's evidence died in a `/tmp` wipe; gate = RSS slope + drain exit 0 |
 | ~~M7~~ ✅ | Releases: tag → AOT binaries ×3 platforms + checksums, CI verifies its own published assets; repo public since Dec-18; `bell --version` stamped — v0.1.0 live |
 | ~~M8~~ ✅ | Portability: x86-64 baseline ladder (shipped floor = **v2 / SSE4.2+POPCNT**, measured) built **and run** on real + CPUID-verified qemu-masked CPUs — 43/43 cells green, zero SIGILL, CI leg `portability-matrix` green on main; `docs/PORTABILITY.md` names the gaps that need hardware (v4-positive, pre-2008 box) |
-| M9 | Clustering: NATS-style route mesh — `CAP_ROUTE`, subscription announcements, origin-slot loop filter, route heartbeat PING/PONG + reconnect-and-re-announce (M5 replay state machine, server-grade), mesh-wide queue groups |
+| ~~M9~~ ✅ | Clustering: static route mesh over `CAP_ROUTE` — RSUB/RUNSUB interest announcements, structural loop-freedom (announce local-only + never re-forward, replacing the never-materialized "origin slot" plan), per-publish peer mask that also collapses overlapping legs to one copy, route heartbeat + redial + full replay, mesh-wide queue groups with member-count weighting; 24 cluster tests + a 3-process `mesh-check.sh` gate (see `docs/CLUSTERING.md`) |
 
 Not on the roadmap: persistence/queues (JetStream-style), TLS, NATS wire-compat (post-1.0 optional
 ingest bridge reusing the retained M0 parser). Clustering moved **into** scope — M9 (DESIGN §15).

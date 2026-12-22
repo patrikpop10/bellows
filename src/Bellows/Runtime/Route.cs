@@ -62,10 +62,10 @@ internal sealed class Route : IDeliveryTarget
     private readonly Dictionary<uint, PeerAlias> _peerAliases = [];
     /// <summary>Interest the peer has announced to us: (subject, queue) → the sid we gave that row in
     /// the router. Recorded in P1 so the mirror is inspectable end-to-end; P2 turns it into rows.</summary>
-    private readonly Dictionary<(string Subject, string? Queue), uint> _interest = [];
+    private readonly Dictionary<(string Subject, string? Queue), (uint Sid, int Weight)> _interest = [];
     private uint _nextInterestSid = 1;
     /// <summary>Announcements drained from the ring since the last snapshot swap (§13.1 batching).</summary>
-    private readonly List<(bool Present, (string Subject, string? Queue) Key, ulong SubjectId, long[]? Tokens, byte[]? QueueBytes)> _pendingMesh = [];
+    private readonly List<(bool Present, (string Subject, string? Queue) Key, ulong SubjectId, long[]? Tokens, byte[]? QueueBytes, int Weight)> _pendingMesh = [];
 
     /// <summary>What we have announced to THIS peer: (subject, queue) → local member count. The
     /// refcount is the difference between "one RSUB per subscription" and "one per interest", which is
@@ -101,7 +101,7 @@ internal sealed class Route : IDeliveryTarget
     public long SinceMs => Volatile.Read(ref _sinceMs);
     /// <summary>ms since the last PONG — the "heartbeat age" the M9 gate asks /varz to expose.</summary>
     public long HeartbeatAgeMs => Established ? Environment.TickCount64 - Volatile.Read(ref _pongTicks) : -1;
-    public int InterestRows => _interest.Count;
+    public int InterestRows { get { lock (_interestGate) return _interest.Count; } }
     public int PeerAliasRows => _peerAliases.Count;
 
     internal long WriterLaps;
@@ -269,19 +269,36 @@ internal sealed class Route : IDeliveryTarget
     {
         if (_pendingMesh.Count == 0)
             return;
-        var rows = new List<(uint Sid, ulong SubjectId, long[]? Tokens, string SubjectKey, ulong QueueId, byte[]? QueueBytes, string? QueueKey)>();
+        var rows = new List<(uint Sid, ulong SubjectId, long[]? Tokens, string SubjectKey, ulong QueueId, byte[]? QueueBytes, string? QueueKey, int Weight)>();
         var retracted = new List<uint>();
+        // The mirror is mutated on the reader task and read by ops/tests from elsewhere, so it needs
+        // a gate; a torn enumeration would report convergence that has not happened. The Router call
+        // stays OUTSIDE it — ApplyMeshRows takes the router's writer lock, and nesting the two would
+        // create a second lock order to reason about for no benefit.
+        lock (_interestGate)
+        {
         foreach (var op in _pendingMesh)
         {
-            bool known = _interest.TryGetValue(op.Key, out uint sid);
+            bool known = _interest.TryGetValue(op.Key, out (uint Sid, int Weight) held);
+            uint sid = held.Sid;
+            int heldWeight = held.Weight;
             if (op.Present)
             {
                 if (known)
+                {
+                    // Re-announce of interest we already hold: the leg must stay ONE leg (otherwise the
+                    // peer duplicates), but its queue weight may have grown — so update, don't re-add.
+                    if (op.Weight != heldWeight)
+                    {
+                        _interest[op.Key] = (sid, op.Weight);
+                        _server.Router.UpdateMeshWeight(this, sid, op.Weight);
+                    }
                     continue;
+                }
                 sid = _nextInterestSid++;
-                _interest[op.Key] = sid;
+                _interest[op.Key] = (sid, op.Weight);
                 ulong queueId = op.Key.Queue is null ? 0 : _server.Router.InternSubject(Encoding.UTF8.GetBytes(op.Key.Queue));
-                rows.Add((sid, op.SubjectId, op.Tokens, op.Key.Subject, queueId, op.QueueBytes, op.Key.Queue));
+                rows.Add((sid, op.SubjectId, op.Tokens, op.Key.Subject, queueId, op.QueueBytes, op.Key.Queue, op.Weight));
             }
             else if (known)
             {
@@ -291,6 +308,7 @@ internal sealed class Route : IDeliveryTarget
             // retract of unknown interest: the peer never announced it (or already retracted) — no-op.
         }
         _pendingMesh.Clear();
+        }
         if (rows.Count > 0 || retracted.Count > 0)
             _server.Router.ApplyMeshRows(this, MeshSlot, rows, retracted);
     }
@@ -451,7 +469,7 @@ internal sealed class Route : IDeliveryTarget
                 // is DESIGN §13.1's named risk. ParseAll flushes the batch after it drains the ring.
                 long[]? tokens = InternTable.HasWildcard(subject.Tokens) ? subject.Tokens : null;
                 _pendingMesh.Add((f.Kind == FrameKind.Rsub, (key, qkey), subject.Id, tokens,
-                    queue is null ? null : queue.Value.Bytes));
+                    queue is null ? null : queue.Value.Bytes, Math.Max(1, r.MemberCount)));
                 return true;
             }
 
@@ -941,45 +959,58 @@ internal sealed class Route : IDeliveryTarget
     /// Never blocks the caller: encoding goes onto the peer's delivery ring, and a peer that cannot
     /// drain is closed by the B10 policy inside EnqueueRemote, not slowed down by the router thread.
     /// </summary>
-    public void Announce(string subject, string? queue, bool present)
+    /// <summary>
+    /// Announce (or retract) one local subscription to this peer, carrying its ABSOLUTE member count.
+    /// The count is the fairness mechanism: one peer must hold exactly ONE forwarding leg per
+    /// (subject, queue) so a message cannot duplicate, but that leg has to weigh as many subscribers as
+    /// the peer actually has — otherwise a 2-member node receives half of what a 2-local peer does
+    /// (measured 533/267 before the count existed). Idempotent on equal counts, so a refcount change
+    /// that lands twice costs nothing.
+    ///
+    /// Subjects are REG'd into our egress alias space first (same frame, same lane, so ordering is
+    /// guaranteed: REG precedes the RSUB that references it, and both precede any forwarded PUB).
+    /// Never blocks the caller: encoding goes onto the peer's delivery ring, and a peer that cannot
+    /// drain is closed by the B10 policy inside EnqueueRemote, not slowed down by the router thread.
+    /// </summary>
+    public void Announce(string subject, string? queue, bool present, int count)
     {
         (string, string?) key = (subject, queue);
         lock (_egress)
         {
-            if (present)
+            int known = _egress.TryGetValue(key, out int n) ? n : 0;
+            if (!present)
             {
-                if (_egress.TryGetValue(key, out int n) && n > 0)
-                {
-                    if (n < int.MaxValue - 1)
-                        _egress[key] = n + 1;
-                    return;    // already announced — a second member must not duplicate the interest
-                }
-                _egress[key] = 1;
-                uint alias = EgressAlias(subject);
-                byte[] qb = queue is null ? [] : Encoding.UTF8.GetBytes(queue);
-                // Two frames, one lane: the subject by alias (REG precedes it inside EgressAlias),
-                // then the queue group inline. A re-announcement of a known subject pays one RSUB.
-                EnqueueCtrl(Bwp.FrameHeaderSize + RsubFixed.WireSize + (qb.Length > 0 ? 2 + qb.Length : 0),
-                    (ref BinWriter w) =>
-                    {
-                        SubjectRef q = qb.Length == 0 ? SubjectRef.None : SubjectRef.OfInline(qb);
-                        Frames.WriteRsub(ref w, FrameKind.Rsub, SubjectRef.OfAlias(alias), q);
-                    });
-            }
-            else if (_egress.TryGetValue(key, out int m))
-            {
-                if (m > 1)
-                {
-                    _egress[key] = m - 1;
-                    return;    // other members still hold this interest
-                }
+                if (known == 0)
+                    return;              // never announced (or already retracted) — nothing to undo
                 _egress.Remove(key);
                 uint alias = _egressAliases.TryGetValue(subject, out uint a) ? a : 0;
                 byte[] sb = Encoding.UTF8.GetBytes(subject);
-                EnqueueCtrl(Bwp.FrameHeaderSize + RsubFixed.WireSize + 2 + sb.Length,
+                byte[] qrb = queue is null ? [] : Encoding.UTF8.GetBytes(queue);
+                // The queue MUST travel on the retraction too: interest is keyed (subject, queue), so a
+                // RUNSUB without the group name retracts nothing and the peer keeps forwarding into an
+                // empty group — a silent loss that looks exactly like a broker bug from the outside.
+                EnqueueCtrl(Bwp.FrameHeaderSize + RsubFixed.WireSize + (qrb.Length > 0 ? 2 + qrb.Length : 0),
                     (ref BinWriter w) => Frames.WriteRsub(ref w, FrameKind.Runsub,
-                        alias != 0 ? SubjectRef.OfAlias(alias) : SubjectRef.OfInline(sb), SubjectRef.None));
+                        alias != 0 ? SubjectRef.OfAlias(alias) : SubjectRef.OfInline(sb),
+                        qrb.Length == 0 ? SubjectRef.None : SubjectRef.OfInline(qrb), 0));
+                return;
             }
+
+            count = Math.Min(count, ushort.MaxValue);
+            if (count < 1)
+                count = 1;
+            if (known == count)
+                return;                  // same weight already announced — a duplicate frame buys nothing
+            bool first = known == 0;
+            _egress[key] = count;
+            uint alias2 = EgressAlias(subject);
+            byte[] qb = queue is null ? [] : Encoding.UTF8.GetBytes(queue);
+            EnqueueCtrl(Bwp.FrameHeaderSize + RsubFixed.WireSize + (qb.Length > 0 ? 2 + qb.Length : 0),
+                (ref BinWriter w) =>
+                {
+                    SubjectRef q = qb.Length == 0 ? SubjectRef.None : SubjectRef.OfInline(qb);
+                    Frames.WriteRsub(ref w, FrameKind.Rsub, SubjectRef.OfAlias(alias2), q, count);
+                });
         }
     }
 
@@ -998,6 +1029,18 @@ internal sealed class Route : IDeliveryTarget
     /// <summary>How many (subject, queue) pairs this peer has been told about — /varz and the flap
     /// invariant ("interest set == local set after every flap") read this.</summary>
     public int AnnouncedRows { get { lock (_egress) return _egress.Count; } }
+
+    /// <summary>Rows this peer announced to US for one subject (queue groups count once per group).</summary>
+    internal int CountInterestFor(string subject)
+    {
+        // Same lock the reader uses to mutate the mirror (ApplyMeshBatch runs on the reader task, but
+        // Announce-side bookkeeping shares _egress) — a torn enumeration here would report phantom
+        // convergence.
+        lock (_interestGate)
+            return _interest.Keys.Count(k => k.Subject == subject);
+    }
+
+    private readonly Lock _interestGate = new();
 
     /// <summary>Encode a control frame into a pooled MsgBuf and hand it to the peer's lane. Ownership
     /// rules are the delivery path's: refs before handoff, release if not enqueued, release on fault.</summary>

@@ -171,3 +171,59 @@ make failover load-balanced: a draining member's share redistributes automatical
 Deliberate: none. The process writes stdout (startup banner) and stderr for anomaly prints only
 (`[worker N] FATAL / EVENT FAULT / epoll_wait failed` — each one is a bug-report-worthy event,
 never routine traffic). All operational state lives in `/varz`; wire it into your monitoring.
+
+## 8. Route mesh (M9)
+
+```bash
+bell serve --port 4222 --id n1 \
+           --routes 10.0.0.2:6223,10.0.0.3:6223 --route-port 4223 --route-token SECRET
+```
+
+Env equivalents: `BELLOWS_ROUTES`, `BELLOWS_ROUTE_PORT`, `BELLOWS_ROUTE_TOKEN`. The mesh lane is a
+**separate BWP listener** (default `--route-port` = `--port + 1`), not a mode on the client port: it
+can and should be firewalled apart, and a plain client that connects there is refused rather than
+silently downgraded.
+
+| knob | default | notes |
+|---|---|---|
+| `--routes` | none | `host:port` peers; a bare `host` dials that host's `--route-port` convention (port + 1) |
+| `--route-port` | `-1` → `--port + 1` | set it explicitly (or `0` for ephemeral) if +1 collides with another node's client port on the same host |
+| `--route-token` | unset | **required with `--routes`** — the CLI exits 2 and the server refuses to start without it |
+| `--id` | machine name | must be **distinct per node**: link ownership is decided by serverId |
+
+Ownership: for each pair, the node with the **lexicographically lower `--id` owns the link and is the
+side that dials**. Both ends derive this from the same two ids, so you can (and normally should) list
+each peer on both sides — the redundant dial is superseded, not duplicated. Duplicate links would mean
+duplicate announcements and duplicate delivery, which is why the rule exists at all. Two nodes sharing
+an `--id` refuse to link (they cannot dedupe); that is a config error, and it is loud by design.
+
+**The mesh must be a full mesh.** Every node lists every other node. Interest is only ever announced
+from local subscriptions, and a message that arrives from the mesh is delivered locally and never
+re-forwarded, so with a missing edge, traffic on that pair simply does not flow — no looping, no
+duplicates, but no delivery either. `/varz` `route_table` shows `dir` (`out`/`in`), `up`, `up_ms`,
+`heartbeat_age_ms`, `interest` and `peer_aliases` per link; `routes_up` is the health number to alert
+on. `route_port` reports the bound listener.
+
+Failure semantics (all bounded, none require your intervention):
+
+- **Dead peer** — a link is torn when no PONG has been seen for `pingIntervalMs × pingMax` (the peer's
+  own HELLO advertisement when it dialed us, ours when it accepted us). A TCP reset ends a session
+  immediately; the heartbeat is what catches a peer that vanished *without* one.
+- **Reconnect** — the dialer retries with exponential backoff (`--routes` peers only; floor 50 ms,
+  cap 2 s) and on success **replays the entire current interest set in both directions**, so a
+  subscription created while the link was down still propagates. Loss across the outage is bounded by
+  at-most-once: messages published to interest nobody could see are dropped, never queued or replayed.
+- **Slow peer** — a route whose delivery lane saturates is closed with `SLOW_CONSUMER` and counted in
+  `slow_consumer_closes`, exactly like a slow client; the mesh never buffers without bound.
+- **Drain** — SIGTERM closes route links with `CLOSE(NORMAL)` and exits 0; the peers redial once the
+  node returns.
+
+Scale limits worth knowing before you grow the mesh: mesh size is `n×(n−1)/2` links, and remote
+interest is replicated per link, so a node with S subscriptions and R peers can hold up to S×R interest
+rows. Queue-group dedupe covers 64 concurrent links (a per-publish bitmask); beyond that a link gets no
+bit and overlapping remote interest can double-forward. One account per mesh, and the route lane is
+unencrypted in v1 (`§12` posture) — run it on a private network or a tunnel.
+
+Evidence and design: `docs/CLUSTERING.md` (phases, decisions, measurements),
+`scripts/mesh-check.sh` (three real nodes: links form, cross-node delivery 2/2, SIGKILL one node →
+survivor 200/200 → mesh heals → drains rc=0).

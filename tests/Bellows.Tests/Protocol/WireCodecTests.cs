@@ -157,6 +157,9 @@ public class WireCodecTests
         Assert.Equal(Goldens.InlineSubject, Encoding.UTF8.GetString(inline.SubjInline));
         Assert.Equal(RefMode.None, inline.QueueMode);    // plain subscription, no group
 
+        Assert.Equal(1, ann.MemberCount);
+        Assert.Equal(7, Frames.ReadRsub(Frame("rsub_weighted").Body).MemberCount); // queue-group weight (§3)
+
         var rev = Frames.ReadRsub(Frame("runsub").Body); // same body, different kind byte
         Assert.Equal(Goldens.RegAlias, rev.SubjAlias);
         Assert.Equal(RefMode.None, rev.QueueMode);
