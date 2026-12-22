@@ -82,7 +82,7 @@ say() { (( QUIET )) || printf '%s\n' "$*"; }
 # of this harness would have happily PASSed a crashing binary as "correctly refused". Two message
 # forms exist (.NET lists the unmet chain, or names nothing) — accept both, reject silence.
 gate_refused() { grep -qE "missing one or more of the (required|following) instruction sets" <<<"$1"; }
-why() { grep -m1 -E 'checks passed|FAIL:|Unhandled exception|missing one or more|Fatal error|Stack overflow|Out of memory' <<<"$1"; }
+why() { grep -m1 -E 'checks passed|FAIL:|Unhandled exception|missing one or more|Fatal error|Stack overflow|Out of memory|libgcc_s|must be installed|error while loading shared libraries' <<<"$1"; }
 # A failing cell must be diagnosable AFTER the fact. Without this, a CI cell that aborts with an
 # unrecognized message records rc=134 and an empty detail column, and there is nothing to read —
 # the same lesson as naming WaitUntil's gates (DESIGN §24): a gate that cannot say WHY it failed

@@ -110,8 +110,12 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
+      # libgcc-s1 is not optional here: a NativeAOT binary executed through qemu-user aborts with
+      # "libgcc_s.so.1 must be installed for pthread_exit to work" without it (CI runs 51118527079 /
+      # 51120531517 each lost the first qemu cell that runs the full suite to exactly that). It looks
+      # like an ISA-gate refusal (rc=134) unless the cell output is kept — hence the dump in the script.
       - name: Toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang qemu-user
+        run: sudo apt-get update && sudo apt-get install -y clang qemu-user libgcc-s1 libstdc++6
       - name: Build + run the ladder
         run: bash scripts/portability-matrix.sh core2duo Nehalem Haswell
       - name: Evidence
