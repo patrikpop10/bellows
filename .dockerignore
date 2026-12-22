@@ -1,0 +1,23 @@
+# Everything here is either build residue, a local artifact, or a milestone evidence directory that
+# must never influence an image build. The context stays small enough that `docker build` is seconds.
+**/bin/
+**/obj/
+**/.vs/
+**/.idea/
+.git/
+.github/
+artifacts/
+bench-artifacts/
+soak-artifacts/
+portability-artifacts/
+BenchmarkDotNet.Artifacts/
+.feed/
+*.user
+*.binlog
+docs/
+examples/
+tests/
+bench/
+# tools/ is needed (the CLI is the image), but the other tools are not.
+tools/Bellows.Stress/
+tools/Bellows.GenGoldens/

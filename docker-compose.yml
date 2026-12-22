@@ -1,0 +1,84 @@
+# Bellows route mesh in three containers.
+#
+# This is a FULL MESH by design (docs/OPS.md §8): every node lists every other node, and link
+# ownership is decided by serverId — the lexicographically lowest node dials each pair. Naming the
+# services n1/n2/n3 is therefore load-bearing, not cosmetic: if two nodes shared an id they could not
+# dedupe their pair, and the broker refuses the link loudly rather than duplicating every message.
+#
+#   docker compose up -d          # start the mesh
+#   curl -s localhost:14223/varz | jq '.routes_up, .route_table'
+#   docker compose down
+#
+# Ports published to the host are client (BWP), route, and NATS bridge, offset per node so all three
+# are reachable at once. Inside the network each node uses the canonical 4222/4223/4224.
+name: bellows-mesh
+
+x-common: &common
+  image: bellows:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  # One credential for the mesh lane, distinct from any client token (docs/CLUSTERING.md D3).
+  environment: &env
+    BELLOWS_ROUTE_TOKEN: change-me-mesh-secret
+    BELLOWS_NATS_PORT: "4224"
+    # Containers get their own mount namespace, so the per-machine serve lock cannot collide.
+    TMPDIR: /tmp
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/bell", "ping", "--url", "127.0.0.1:4222"]
+    interval: 10s
+    timeout: 3s
+    start_period: 5s
+    retries: 3
+
+services:
+  n1:
+    <<: *common
+    environment:
+      <<: *env
+      BELLOWS_ID: n1
+      # n1 is the lowest id, so it owns (and therefore dials) both of its links.
+      BELLOWS_ROUTES: n2:4223,n3:4223
+    command: ["serve", "--routes", "n2:4223,n3:4223", "--route-port", "4223", "--nats-port", "4224"]
+    ports:
+      - "14222:4222"   # BWP clients
+      - "14223:4223"   # route lane (do not publish this on a public host)
+      - "14224:4224"   # NATS bridge
+    volumes:
+      - n1-tmp:/tmp
+
+  n2:
+    <<: *common
+    environment:
+      <<: *env
+      BELLOWS_ID: n2
+      # n2 owns only the n2↔n3 pair (n2 < n3); its link to n1 is dialed BY n1 and accepted here.
+      BELLOWS_ROUTES: n3:4223
+    command: ["serve", "--routes", "n3:4223", "--route-port", "4223", "--nats-port", "4224"]
+    ports:
+      - "14322:4222"
+      - "14323:4223"
+      - "14324:4224"
+    volumes:
+      - n2-tmp:/tmp
+
+  n3:
+    <<: *common
+    environment:
+      <<: *env
+      BELLOWS_ID: n3
+      # n3 is the highest id: it owns no link, so it lists none and simply accepts both.
+      BELLOWS_ROUTES: ""
+    command: ["serve", "--route-port", "4223", "--nats-port", "4224"]
+    ports:
+      - "14422:4222"
+      - "14423:4223"
+      - "14424:4224"
+    volumes:
+      - n3-tmp:/tmp
+
+volumes:
+  n1-tmp:
+  n2-tmp:
+  n3-tmp:
