@@ -82,7 +82,16 @@ say() { (( QUIET )) || printf '%s\n' "$*"; }
 # of this harness would have happily PASSed a crashing binary as "correctly refused". Two message
 # forms exist (.NET lists the unmet chain, or names nothing) — accept both, reject silence.
 gate_refused() { grep -qE "missing one or more of the (required|following) instruction sets" <<<"$1"; }
-why() { grep -m1 -E 'checks passed|FAIL:|Unhandled exception|missing one or more' <<<"$1"; }
+why() { grep -m1 -E 'checks passed|FAIL:|Unhandled exception|missing one or more|Fatal error|Stack overflow|Out of memory' <<<"$1"; }
+# A failing cell must be diagnosable AFTER the fact. Without this, a CI cell that aborts with an
+# unrecognized message records rc=134 and an empty detail column, and there is nothing to read —
+# the same lesson as naming WaitUntil's gates (DESIGN §24): a gate that cannot say WHY it failed
+# asserts less than it appears to.
+dump() { # target, rc, output  -> $OUT/cells/<slug>.log, kept by the artifact upload
+  local slug=${1//[^A-Za-z0-9._-]/_}
+  mkdir -p "$OUT/cells"
+  { echo "== cell $1 | rc=$2 | $(date -Is)"; echo "== output:"; printf '%s\n' "$3"; } >"$OUT/cells/$slug.log" 2>/dev/null
+}
 record() { # kind,target,expect,rc,verdict,detail
   # The gate message is a comma-separated list of instruction sets — keep it greppable as ONE csv
   # field by demoting its commas to ';'.
@@ -183,7 +192,8 @@ for isa in "${ISAS[@]}"; do
   if (( smoke_lvl <= NAT )); then
     out=$("$BIN/Bellows.AotSmoke-$isa/Bellows.AotSmoke" 2>&1); rc=$?
     v=$([[ $rc -eq 0 ]] && echo PASS || echo FAIL); check x "$v"
-    record "smoke" "native/Bellows.AotSmoke:$tag" run $rc "$v" "$(tail -1 <<<"$out")"
+    [[ $v == PASS ]] || dump "native_AotSmoke_$tag" $rc "$out"
+    record "smoke" "native/Bellows.AotSmoke:$tag" run $rc "$v" "$(why "$out")"
   fi
 done
 
@@ -204,6 +214,7 @@ else
       out=$(timeout 900 $runner "$smoke" 2>&1); rc=$?
       if (( smoke_lvl <= cl )); then
         v=$([[ $rc -eq 0 ]] && echo PASS || echo FAIL); check x "$v"
+        [[ $v == PASS ]] || dump "${cpu}_AotSmoke_${tag}" $rc "$out"
         record "smoke" "$cpu/AotSmoke:$tag" run $rc "$v" "$(why "$out")"
       else
         v=$([[ $rc -eq $GATE_RC ]] && gate_refused "$out" && echo PASS || echo FAIL); check x "$v"
@@ -216,6 +227,7 @@ else
         myport=$BASE_PORT; BASE_PORT=$((BASE_PORT+1))
         read -r p f d o <<<"$(cli_functional "$cli" $myport "$runner")"
         v=$([[ $p == 1 && $f == 1 && $d == 0 && $o == 1 ]] && echo PASS || echo FAIL); check x "$v"
+        [[ $v == PASS ]] || dump "${cpu}_Cli_${tag}_live" "-" "$(tail -40 "$LOG" 2>/dev/null)"
         record "live" "$cpu/Bellows.Cli:$tag" run "-" "$v" "ping=$p flow=$f drain=$d ours=$o"
       else
         v=$([[ $rc -eq $GATE_RC ]] && gate_refused "$out" && echo PASS || echo FAIL); check x "$v"
