@@ -6,6 +6,7 @@ using System.Text;
 using Anvil.Collections;
 using Anvil.IO;
 using Bellows.Protocol.Wire;
+using Bellows.Routing;
 using Bellows.Transport;
 
 namespace Bellows.Runtime;
@@ -64,6 +65,17 @@ internal sealed class Route : IDeliveryTarget
     /// the router. Recorded in P1 so the mirror is inspectable end-to-end; P2 turns it into rows.</summary>
     private readonly Dictionary<(string Subject, string? Queue), uint> _interest = [];
     private uint _nextInterestSid = 1;
+    /// <summary>Announcements drained from the ring since the last snapshot swap (§13.1 batching).</summary>
+    private readonly List<(bool Present, (string Subject, string? Queue) Key, ulong SubjectId, long[]? Tokens, byte[]? QueueBytes)> _pendingMesh = [];
+
+    /// <summary>What we have announced to THIS peer: (subject, queue) → local member count. The
+    /// refcount is the difference between "one RSUB per subscription" and "one per interest", which is
+    /// what a mesh-wide queue group needs (a 40-member group is one peer row, not 40).</summary>
+    private readonly Dictionary<(string Subject, string? Queue), int> _egress = [];
+    /// <summary>Our egress alias space (§5: per-connection, per-direction) — subjects we REG'd so the
+    /// peer's RSUBs ride 4-byte refs instead of repeating bytes per announcement.</summary>
+    private readonly Dictionary<string, uint> _egressAliases = [];
+    private uint _nextEgressAlias = 1;
 
     private long _pongTicks;
     private long _sinceMs;
@@ -198,34 +210,76 @@ internal sealed class Route : IDeliveryTarget
 
     private void ParseAll(ref bool stop)
     {
-        while (!stop)
+        try
         {
-            _rx.AsSpans(out ReadOnlySpan<byte> a, out ReadOnlySpan<byte> b);
-            var outcome = FrameReader.TryParse(a, _server.Limits, out RawFrame f, out int consumed, out FrameError ferr);
-            switch (outcome)
+            while (!stop)
             {
-                case FrameOutcome.Ok:
-                    _rx.CommitRead((nuint)consumed);
-                    if (!Handle(f, ref stop))
+                _rx.AsSpans(out ReadOnlySpan<byte> a, out ReadOnlySpan<byte> b);
+                var outcome = FrameReader.TryParse(a, _server.Limits, out RawFrame f, out int consumed, out FrameError ferr);
+                switch (outcome)
+                {
+                    case FrameOutcome.Ok:
+                        _rx.CommitRead((nuint)consumed);
+                        if (!Handle(f, ref stop))
+                            stop = true;
+                        break;
+                    case FrameOutcome.Skipped:
+                        // §2 forward-compat: an OPTIONAL frame this build cannot use is counted, never
+                        // fatal — that is the rule that lets a new node and an old node share a mesh.
+                        _rx.CommitRead((nuint)consumed);
+                        _server.CountControlDrop();
+                        break;
+                    case FrameOutcome.Error:
+                        _server.CountProtocolError();
+                        BuildClose(MapFrameError(ferr), $"route frame error {ferr}");
                         stop = true;
-                    break;
-                case FrameOutcome.Skipped:
-                    // §2 forward-compat: an OPTIONAL frame this build cannot use is counted, never
-                    // fatal — that is the rule that lets a new node and an old node share a mesh.
-                    _rx.CommitRead((nuint)consumed);
-                    _server.CountControlDrop();
-                    break;
-                case FrameOutcome.Error:
-                    _server.CountProtocolError();
-                    BuildClose(MapFrameError(ferr), $"route frame error {ferr}");
-                    stop = true;
-                    return;
-                default: // NeedMore
-                    if (!b.IsEmpty && DefragRing())
-                        continue;
-                    return;
+                        return;
+                    default: // NeedMore
+                        if (!b.IsEmpty && DefragRing())
+                            continue;
+                        return;
+                }
             }
         }
+        finally
+        {
+            // Exactly one snapshot swap per drained batch — including on the error path, so interest
+            // that did arrive before a teardown is never silently dropped.
+            ApplyMeshBatch();
+        }
+    }
+
+    /// <summary>Collapse a drained batch of peer announcements into router rows: adds and retracts in
+    /// ONE rebuild. A re-announce of already-known interest is a no-op rather than a replace — the row
+    /// IS the peer's forwarding leg, so churning it would churn mesh traffic for nothing.</summary>
+    private void ApplyMeshBatch()
+    {
+        if (_pendingMesh.Count == 0)
+            return;
+        var rows = new List<(uint Sid, ulong SubjectId, long[]? Tokens, string SubjectKey, ulong QueueId, byte[]? QueueBytes, string? QueueKey)>();
+        var retracted = new List<uint>();
+        foreach (var op in _pendingMesh)
+        {
+            bool known = _interest.TryGetValue(op.Key, out uint sid);
+            if (op.Present)
+            {
+                if (known)
+                    continue;
+                sid = _nextInterestSid++;
+                _interest[op.Key] = sid;
+                ulong queueId = op.Key.Queue is null ? 0 : _server.Router.InternSubject(Encoding.UTF8.GetBytes(op.Key.Queue));
+                rows.Add((sid, op.SubjectId, op.Tokens, op.Key.Subject, queueId, op.QueueBytes, op.Key.Queue));
+            }
+            else if (known)
+            {
+                _interest.Remove(op.Key);
+                retracted.Add(sid);
+            }
+            // retract of unknown interest: the peer never announced it (or already retracted) — no-op.
+        }
+        _pendingMesh.Clear();
+        if (rows.Count > 0 || retracted.Count > 0)
+            _server.Router.ApplyMeshRows(this, rows, retracted);
     }
 
     private static CloseReason MapFrameError(FrameError e) => e switch
@@ -374,15 +428,12 @@ internal sealed class Route : IDeliveryTarget
                     : Resolve(r.QueueMode, r.QueueAlias, r.QueueInline, "RSUB queue");
                 string key = Encoding.UTF8.GetString(subject.Bytes);
                 string? qkey = queue is null ? null : Encoding.UTF8.GetString(queue.Value.Bytes);
-                (string, string?) tuple = (key, qkey);
-                if (f.Kind == FrameKind.Runsub)
-                {
-                    if (_interest.Remove(tuple, out uint sid))
-                        _server.Router.Unsubscribe(this, sid, 0); // P2 keeps this symmetric with rows
-                    return true;
-                }
-                if (!_interest.ContainsKey(tuple))
-                    _interest[tuple] = _nextInterestSid++;
+                // STAGED, not applied: a reconnect replays hundreds of announcements, and applying
+                // each one immediately is one COW snapshot rebuild per frame — O(n²) per storm, which
+                // is DESIGN §13.1's named risk. ParseAll flushes the batch after it drains the ring.
+                long[]? tokens = InternTable.HasWildcard(subject.Tokens) ? subject.Tokens : null;
+                _pendingMesh.Add((f.Kind == FrameKind.Rsub, (key, qkey), subject.Id, tokens,
+                    queue is null ? null : queue.Value.Bytes));
                 return true;
             }
 
@@ -830,4 +881,97 @@ internal sealed class Route : IDeliveryTarget
             return;
         BuildClose(CloseReason.Normal, reason);
     }
+
+    // ---- outbound interest (M9 P2) ------------------------------------------------------------------
+
+    /// <summary>
+    /// Announce (or retract) ONE local subscription to this peer. Idempotent by construction: the
+    /// egress mirror refcounts members per (subject, queue), so a queue group with 40 members is ONE
+    /// RSUB, and the last member leaving is the only RUNSUB. That matters twice over — bytes, and the
+    /// peer's row count, which is what keeps a mesh-wide queue group's round-robin honest.
+    ///
+    /// Subjects are REG'd into our egress alias space first (same frame, same lane, so ordering is
+    /// guaranteed: REG precedes the RSUB that references it, and both precede any forwarded PUB).
+    /// Never blocks the caller: encoding goes onto the peer's delivery ring, and a peer that cannot
+    /// drain is closed by the B10 policy inside EnqueueRemote, not slowed down by the router thread.
+    /// </summary>
+    public void Announce(string subject, string? queue, bool present)
+    {
+        (string, string?) key = (subject, queue);
+        lock (_egress)
+        {
+            if (present)
+            {
+                if (_egress.TryGetValue(key, out int n) && n > 0)
+                {
+                    if (n < int.MaxValue - 1)
+                        _egress[key] = n + 1;
+                    return;    // already announced — a second member must not duplicate the interest
+                }
+                _egress[key] = 1;
+                uint alias = EgressAlias(subject);
+                byte[] qb = queue is null ? [] : Encoding.UTF8.GetBytes(queue);
+                // Two frames, one lane: the subject by alias (REG precedes it inside EgressAlias),
+                // then the queue group inline. A re-announcement of a known subject pays one RSUB.
+                EnqueueCtrl(Bwp.FrameHeaderSize + RsubFixed.WireSize + (qb.Length > 0 ? 2 + qb.Length : 0),
+                    (ref BinWriter w) =>
+                    {
+                        SubjectRef q = qb.Length == 0 ? SubjectRef.None : SubjectRef.OfInline(qb);
+                        Frames.WriteRsub(ref w, FrameKind.Rsub, SubjectRef.OfAlias(alias), q);
+                    });
+            }
+            else if (_egress.TryGetValue(key, out int m))
+            {
+                if (m > 1)
+                {
+                    _egress[key] = m - 1;
+                    return;    // other members still hold this interest
+                }
+                _egress.Remove(key);
+                uint alias = _egressAliases.TryGetValue(subject, out uint a) ? a : 0;
+                byte[] sb = Encoding.UTF8.GetBytes(subject);
+                EnqueueCtrl(Bwp.FrameHeaderSize + RsubFixed.WireSize + 2 + sb.Length,
+                    (ref BinWriter w) => Frames.WriteRsub(ref w, FrameKind.Runsub,
+                        alias != 0 ? SubjectRef.OfAlias(alias) : SubjectRef.OfInline(sb), SubjectRef.None));
+            }
+        }
+    }
+
+    private uint EgressAlias(string subject)
+    {
+        if (_egressAliases.TryGetValue(subject, out uint a))
+            return a;
+        a = _nextEgressAlias++;
+        _egressAliases[subject] = a;
+        byte[] sb = Encoding.UTF8.GetBytes(subject);
+        EnqueueCtrl(Bwp.FrameHeaderSize + RegFixed.WireSize + 2 + sb.Length,
+            (ref BinWriter w) => Frames.WriteReg(ref w, a, sb));
+        return a;
+    }
+
+    /// <summary>How many (subject, queue) pairs this peer has been told about — /varz and the flap
+    /// invariant ("interest set == local set after every flap") read this.</summary>
+    public int AnnouncedRows { get { lock (_egress) return _egress.Count; } }
+
+    /// <summary>Encode a control frame into a pooled MsgBuf and hand it to the peer's lane. Ownership
+    /// rules are the delivery path's: refs before handoff, release if not enqueued, release on fault.</summary>
+    private void EnqueueCtrl(int size, CtrlWrite write)
+    {
+        long buf = _pool.Acquire(size);
+        try
+        {
+            var w = new BinWriter(MsgBuf.AsSpan(buf, size));
+            write(ref w);
+            MsgBuf.SetLength(buf, (int)w.Position);
+            MsgBuf.AddRef(buf);
+            if (!EnqueueRemote(buf))
+                _pool.Release(buf);
+        }
+        catch (Exception)
+        {
+            _pool.Release(buf);
+        }
+    }
+
+    private delegate void CtrlWrite(ref BinWriter w);
 }

@@ -196,6 +196,175 @@ public class ClusterTests
         await s.DisposeAsync();
     }
 
+    // ---- M9 P2: interest propagation -----------------------------------------------------------------
+
+    [Fact]
+    public async Task New_subscription_becomes_visible_mesh_wide_under_100ms()
+    {
+        // DESIGN §7's "< 100 ms announce convergence" gate, measured the way docs/BENCHMARKS.md §3
+        // learned to measure anything on a shared runner: the MIN of many samples. An unlucky scheduler
+        // slice inflates one sample, never all of them — a single-sample latency assert is a flake with
+        // a number attached, and silently loosening the budget to 2 s would stop testing the gate at all.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+        await using var client = await BellowsClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, a.Port), new ClientOptions());
+
+        long best = long.MaxValue;
+        for (int round = 0; round < 12; round++)
+        {
+            string subject = $"mesh.conv.{round}";
+            long t0 = Environment.TickCount64;
+            uint sid = client.Subscribe(subject, _ => { });
+            Assert.True(await WaitUntil(() => b.HasMatchingSubscriptions(subject),
+                $"peer never learned interest in {subject}", 2_000));
+            best = Math.Min(best, Environment.TickCount64 - t0);
+            client.Unsubscribe(sid);
+            Assert.True(await WaitUntil(() => !b.HasMatchingSubscriptions(subject),
+                $"peer never retracted interest in {subject}", 2_000));
+        }
+        await client.DisposeAsync();
+        Assert.True(best < 100, $"best-case announce convergence was {best} ms (gate: < 100 ms)");
+    }
+
+    [Fact]
+    public async Task A_link_that_forms_late_learns_the_existing_set()
+    {
+        // The replay path, not the delta path — and the one that a naive "announce on change" design
+        // gets wrong forever: interest that predates the link must still reach the peer, which is the
+        // same reason M5 replays subscriptions on reconnect instead of only forwarding new ones.
+        // Direction matters: the LOWER serverId owns the link, so the listener here is the higher id
+        // ("bellows-z") and it is dial-only-in; if both were swapped no link would ever form.
+        var z = await SpawnAsync(ServerEngine.BclAsync, "bellows-z", routes: null);
+        await using var client = await BellowsClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, z.Port), new ClientOptions());
+        client.Subscribe("mesh.before-the-link", _ => { });
+        Assert.True(await WaitUntil(() => z.HasMatchingSubscriptions("mesh.before-the-link"),
+            "local interest never registered", 5_000));
+
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{z.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && z.RouteCount == 1, "late link", 15_000));
+        Assert.True(await WaitUntil(() => a.HasMatchingSubscriptions("mesh.before-the-link"),
+            "peer that joined late never learned pre-existing interest", 3_000));
+        Assert.Equal(1, a.MeshInterestRows);
+
+        await a.DisposeAsync();
+        await z.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Replayed_announce_storm_coalesces_into_few_rebuilds()
+    {
+        // DESIGN §13.1's named risk, in the shape it actually bites: a link (re)forming replays the
+        // whole local set at once — hundreds of RSUBs. RouteEstablished enqueues them back-to-back, the
+        // peer's writer burst ships them in a handful of sends, and the receiving side drains each
+        // segment as ONE batch (Route.ApplyMeshBatch → Router.ApplyMeshRows → one snapshot swap).
+        // Per-frame rebuilds here would be O(n²) per flap, which is what P4's 100× flap gate depends on.
+        const int subs = 200;
+        var z = await SpawnAsync(ServerEngine.BclAsync, "bellows-z", routes: null);
+        var clients = new List<BellowsClient>();
+        var c0 = await BellowsClient.ConnectAsync(new IPEndPoint(IPAddress.Loopback, z.Port), new ClientOptions());
+        clients.Add(c0);
+        for (int i = 0; i < subs; i++)
+            c0.Subscribe($"mesh.replay.{i}", _ => { });
+        Assert.True(await WaitUntil(() => z.LiveSubscriptions >= subs, "local storm never registered", 10_000));
+
+        long before = 0;
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{z.RouteEndpoint}"]);
+        // Measure the RECEIVING side's rebuilds from the moment the link exists.
+        Assert.True(await WaitUntil(() => a.RouteCount == 1, "late dialer never linked", 15_000));
+        before = a.MeshRebuilds;
+        Assert.True(await WaitUntil(() => a.MeshInterestRows >= subs,
+            $"peer learned only {a.MeshInterestRows}/{subs} replayed subjects", 15_000));
+        long delta = a.MeshRebuilds - before;
+
+        foreach (var c in clients)
+            await c.DisposeAsync();
+        await a.DisposeAsync();
+        await z.DisposeAsync();
+        // 200 rows in ≤ a couple of dozen swaps means batching is holding; per-frame would be ~200.
+        Assert.True(delta < subs / 8,
+            $"replay storm cost {delta} snapshot rebuilds for {subs} rows — §13.1 batching is not holding");
+    }
+
+    [Fact]
+    public async Task Incremental_announces_never_rebuild_more_than_once_per_row()
+    {
+        // The churn case, recorded honestly rather than gated optimistically: when a client issues SUBs
+        // one at a time, each announce is its own write and the peer's drain holds ~1 frame, so batching
+        // cannot help. The invariant worth enforcing is that it never AMPLIFIES (≤ one rebuild per row,
+        // plus the peer's own traffic) — the O(n²) failure mode is prevented by the replay case above.
+        const int subs = 200;
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+        await using var client = await BellowsClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, a.Port), new ClientOptions());
+
+        long before = b.MeshRebuilds;
+        for (int i = 0; i < subs; i++)
+            client.Subscribe($"mesh.churn.{i}", _ => { });
+        Assert.True(await WaitUntil(() => b.MeshInterestRows >= subs,
+            $"peer only learned {b.MeshInterestRows}/{subs} announced subjects", 15_000));
+        long delta = b.MeshRebuilds - before;
+
+        await client.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+        Assert.True(delta <= subs,
+            $"{delta} rebuilds for {subs} rows means the mesh amplifies snapshot work rather than coalescing it");
+    }
+
+    [Fact]
+    public async Task A_queue_group_announces_once_not_once_per_member()
+    {
+        // Interest is a SET (CLUSTERING D4): four members of one group are one peer row. If it were
+        // four, the peer would build four forwarding legs for the same subject and a mesh-wide queue
+        // group would receive each message four times — a duplication bug wearing a bookkeeping hat.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        var clients = new List<BellowsClient>();
+        for (int i = 0; i < 4; i++)
+        {
+            var c = await BellowsClient.ConnectAsync(new IPEndPoint(IPAddress.Loopback, a.Port), new ClientOptions());
+            c.Subscribe("mesh.jobs", _ => { }, "workers");   // (subject, handler, queue)
+            clients.Add(c);
+        }
+        Assert.True(await WaitUntil(() => a.LiveSubscriptions >= 4, "local queue members never all registered", 5_000));
+        Assert.True(await WaitUntil(() => b.MeshInterestRows >= 1, "group never announced", 5_000));
+        // Give any straggler announces a chance to arrive, THEN assert the count is exactly one.
+        await Task.Delay(1_500);
+        Assert.Equal(1, b.MeshInterestRows);
+        Assert.Equal(1, a.MeshAnnouncedRows);
+
+        foreach (var c in clients)
+            await c.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Wildcard_interest_crosses_the_mesh_as_wildcard()
+    {
+        // A peer's `metrics.*` must match a forwarded `metrics.cpu` on the far side, i.e. the token
+        // plan has to travel with the announcement rather than degrading to an exact subject.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+        await using var client = await BellowsClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, a.Port), new ClientOptions());
+        client.Subscribe("metrics.*", _ => { });
+        Assert.True(await WaitUntil(() => b.HasMatchingSubscriptions("metrics.cpu"),
+            "wildcard interest never reached the peer", 5_000));
+        Assert.False(b.HasMatchingSubscriptions("metrics"), "wildcard matched one token too few");
+        await client.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+    }
+
     // ---- helpers -----------------------------------------------------------------------------------
 
     /// <summary>Node with an ephemeral client port AND an ephemeral route port; peers get wired by

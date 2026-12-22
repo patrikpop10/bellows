@@ -15,6 +15,9 @@ internal sealed class Subscription
     public readonly long[]? Tokens;      // non-null only for wildcard subscriptions
     public readonly string SubjectKey;
     public readonly ulong QueueId;       // 0 = unqueued
+    /// <summary>Queue group name (null = unqueued). M9 needs the bytes, not just the interned id:
+    /// an RSUB carries the group name to a peer that has never seen our alias space.</summary>
+    public readonly string? QueueKey;
     public readonly QueueGroup? Group;
     /// <summary>M9: this row's target is a mesh route, not a local client. Two consequences, both
     /// structural: the encoded frame is a PUB (a peer is not a subscriber with an sid — it is another
@@ -28,7 +31,7 @@ internal sealed class Subscription
     public int Active = 1;
 
     public Subscription(IDeliveryTarget target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
-        ulong queueId, QueueGroup? group, uint maxMsgs, bool isRoute = false)
+        ulong queueId, QueueGroup? group, uint maxMsgs, bool isRoute = false, string? queueKey = null)
     {
         Target = target;
         Sid = sid;
@@ -36,6 +39,7 @@ internal sealed class Subscription
         Tokens = tokens;
         SubjectKey = subjectKey;
         QueueId = queueId;
+        QueueKey = queueKey;
         Group = group;
         IsRoute = isRoute;
         Tail = maxMsgs == 0 ? -1 : (int)Math.Min(maxMsgs, int.MaxValue - 1);
@@ -73,6 +77,14 @@ internal struct SubjectBlock
 {
     public Subscription[] Plain;
     public QueueGroup[] Groups;
+
+    /// <summary>Shared empty plan. A `default(SubjectBlock)` has NULL arrays, and the trie only builds
+    /// blocks for nodes that actually hold subscriptions — so an INTERIOR node (a strict prefix of some
+    /// wildcard, e.g. the "a" in "a.>") left `Block` default and every walk that terminated there
+    /// dereferenced nulls: publishing "a" killed the publisher with CLOSE(ProtocolViolation), and
+    /// HasMatchingSubscriptions threw the same way. Found by M9's mesh tests, fixed structurally rather
+    /// than by null-checking each call site (RouterTests.Publish_To_Prefix_Of_A_Wildcard_Sub_Is_Not_Fatal).</summary>
+    public static readonly SubjectBlock Empty = new() { Plain = [], Groups = [] };
 }
 
 /// <summary>Immutable wildcard trie node (writer-built, publisher-read).</summary>
@@ -82,7 +94,7 @@ internal sealed class WNode
     public WNode? Gt;                    // '>' child: matches any ≥1 remaining tokens
     public long[] Keys = [];
     public WNode[] Kids = [];
-    public SubjectBlock Block;           // one block per node (plain + groups merged)
+    public SubjectBlock Block = SubjectBlock.Empty;   // one block per node (plain + groups merged)
 }
 
 /// <summary>Published routing state (DESIGN.md B7): exact SwissTable + trie + stable group objects.
@@ -167,10 +179,14 @@ internal sealed class Router
                     _groups[(subjectKey, queueId)] = group;
                 }
             }
-            _subs.Add(new Subscription(target, sid, subjectId, tokens, subjectKey, queueId, group, maxMsgs, isRoute));
+            _subs.Add(new Subscription(target, sid, subjectId, tokens, subjectKey, queueId, group, maxMsgs,
+                isRoute, queueBytes is null ? null : System.Text.Encoding.UTF8.GetString(queueBytes)));
             PublishLocked();
-            return true;
         }
+        // AFTER the lock: dispatching to the mesh takes the route-table lock, and route teardown takes
+        // that lock before calling back in here (PublishLocked's note). Same rule on every writer.
+        FlushMesh();
+        return true;
     }
 
     /// <summary>UNSUB: maxMsgs == 0 removes now; &gt; 0 arms a delivery tail (§6) that the delivery
@@ -183,15 +199,21 @@ internal sealed class Router
             {
                 if (RemoveCoreLocked(target, sid))
                     PublishLocked();
-                return;
             }
-            foreach (var sub in _subs)
-                if (sub.Target == target && sub.Sid == sid)
-                {
-                    Interlocked.Exchange(ref sub.Tail, (int)Math.Min(maxMsgs, int.MaxValue - 1));
-                    return; // sid stays active until the tail flushes — no snapshot change needed
-                }
+            else
+            {
+                foreach (var sub in _subs)
+                    if (sub.Target == target && sub.Sid == sid)
+                    {
+                        // sid stays active until the tail flushes — no snapshot change needed. Interest
+                        // is NOT retracted here on purpose: the peer must keep receiving the tail's
+                        // remaining messages, and the flush calls Unsubscribe(...,0) when it ends.
+                        Interlocked.Exchange(ref sub.Tail, (int)Math.Min(maxMsgs, int.MaxValue - 1));
+                        break;
+                    }
+            }
         }
+        FlushMesh();
     }
 
     /// <summary>Conn teardown: drop all subs, retire the delivery ring for the sweeper.</summary>
@@ -215,6 +237,7 @@ internal sealed class Router
             }
             _retiring.Add((conn, DateTime.UtcNow));
         }
+        FlushMesh();   // a dead conn's interest must be retracted from the mesh, outside the lock
     }
 
     /// <summary>Retired-conn sweep: release stranded deliveries + dispose rings once no in-flight
@@ -409,7 +432,119 @@ internal sealed class Router
         foreach (var (node, wb) in wildBuilders)
             node.Block = new SubjectBlock { Plain = [.. wb.Plain], Groups = [.. wb.Groups] };
 
+        _ = Interlocked.Increment(ref _rebuilds);
+
+        // ---- M9 mesh delta: what this node's LOCAL subscriptions now are, vs what we announced ----
+        // Computed HERE from the canonical set after the mutation, never at the SUB/UNSUB call sites.
+        // Two reasons, one correctness and one cost:
+        //  * Subscribe() replace-at-registers (RemoveCore + add) and tail-unsub retire both come
+        //    through this door. A site-level hook would emit RUNSUB+RSUB for a subscription that never
+        //    actually disappeared — and a peer that briefly retracts interest drops messages the mesh
+        //    could have delivered. Diffing the settled set makes that impossible by construction.
+        //  * Route rows are SKIPPED, which is the "never re-announce remote interest" loop rule
+        //    (docs/CLUSTERING.md §5) expressed as one line instead of a protocol mechanism.
+        // Batching (DESIGN §13.1, the named risk): this is O(local subs) inside an already O(subs)
+        // rebuild, so an inbound announce storm costs one swap per drained frame batch, not per frame
+        // — _rebuilds is exactly the counter ClusterTests asserts on.
+        var next = new Dictionary<(string Subject, string? Queue), byte>(_meshInterest.Count);
+        foreach (var s in _subs)
+        {
+            if (s.IsRoute)
+                continue;
+            (string, string?) key = (s.SubjectKey, s.QueueKey);
+            next.TryGetValue(key, out byte n);
+            if (n < 255) n++;              // saturating member count: >255 members is still "present"
+            next[key] = n;
+        }
+        List<(string Subject, string? Queue)>? added = null, removed = null;
+        foreach (var (key, n) in next)
+            if (n > 0 && !_meshInterest.ContainsKey(key))
+                (added ??= []).Add(key);
+        foreach (var (key, n) in _meshInterest)
+            if (n > 0 && !next.ContainsKey(key))
+                (removed ??= []).Add(key);
+        _meshInterest = next;
         Volatile.Write(ref _snap, new RoutingSnapshot(map, [.. blocks], wildRoot, _subs.Count));
+        // Ordered, but NOT dispatched from here: PublishLocked runs holding _write, and the mesh
+        // dispatch takes the route-table lock — while route teardown takes the route lock and then
+        // calls RemoveConn (which wants _write). That is an AB-BA deadlock waiting to fire under a
+        // flap test. So the delta is queued here and FlushMesh() sends it after _write is released.
+        if (added is not null)
+            foreach (var k in added)
+                _meshPending.Add((true, k.Subject, k.Queue));
+        if (removed is not null)
+            foreach (var k in removed)
+                _meshPending.Add((false, k.Subject, k.Queue));
+    }
+
+    /// <summary>Send the interest deltas accumulated by rebuilds since the last call. MUST be invoked
+    /// outside <c>_write</c> (see the lock-order note in PublishLocked).</summary>
+    public void FlushMesh()
+    {
+        List<(bool Present, string Subject, string? Queue)>? batch = null;
+        lock (_write)
+        {
+            if (_meshPending.Count == 0)
+                return;
+            batch = _meshPending;
+            _meshPending = [];
+        }
+        foreach (var op in batch!)
+            _server.AnnounceMesh(op.Present, op.Subject, op.Queue);
+    }
+
+    // ---- M9 mesh interest surface -------------------------------------------------------------------
+
+    private long _rebuilds;
+    private Dictionary<(string Subject, string? Queue), byte> _meshInterest = [];
+    private List<(bool Present, string Subject, string? Queue)> _meshPending = [];
+
+    /// <summary>Snapshot rebuild count — the §13.1 risk made measurable.</summary>
+    public long SnapshotRebuilds => Volatile.Read(ref _rebuilds);
+
+    /// <summary>Current LOCAL mesh interest (subject, queue) pairs. A route that comes up mid-life (or
+    /// after a flap, P4) replays exactly this, so the peer's mirror converges to the truth rather than
+    /// to whatever churn happened since boot.</summary>
+    public (string Subject, string? Queue)[] LocalInterest()
+    {
+        lock (_write)
+            return [.. _meshInterest.Keys];
+    }
+
+    /// <summary>Apply a drained batch of peer announcements in ONE snapshot swap (§13.1 batching).
+    /// Returns the number of rows changed; per-frame Subscribe() would cost N rebuilds for N frames.</summary>
+    public int ApplyMeshRows(IDeliveryTarget route,
+        List<(uint Sid, ulong SubjectId, long[]? Tokens, string SubjectKey, ulong QueueId, byte[]? QueueBytes, string? QueueKey)> rows,
+        List<uint> retracted)
+    {
+        if (rows.Count == 0 && retracted.Count == 0)
+            return 0;
+        lock (_write)
+        {
+            foreach (var r in rows)
+            {
+                QueueGroup? group = null;
+                if (r.QueueId != 0)
+                {
+                    if (!_groups.TryGetValue((r.SubjectKey, r.QueueId), out group))
+                    {
+                        group = new QueueGroup();
+                        _groups[(r.SubjectKey, r.QueueId)] = group;
+                    }
+                }
+                RemoveCoreLocked(route, r.Sid);
+                _subs.Add(new Subscription(route, r.Sid, r.SubjectId, r.Tokens, r.SubjectKey,
+                    r.QueueId, group, 0, isRoute: true, r.QueueKey));
+            }
+            foreach (uint sid in retracted)
+                RemoveCoreLocked(route, sid);
+            PublishLocked();
+        }
+        // A route applying peer announcements must not echo them back out (§5 skip in PublishLocked
+        // already keeps the SET stable); flushing here is what lets a *local* delta that rode the same
+        // rebuild go out without holding _write across the route dispatch.
+        FlushMesh();
+        return rows.Count + retracted.Count;
     }
 
     // ---- reader side -----------------------------------------------------------------------------

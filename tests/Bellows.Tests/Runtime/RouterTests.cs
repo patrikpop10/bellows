@@ -148,6 +148,45 @@ public class RouterTests
         }
     }
 
+    /// <summary>
+    /// Regression (found by M9's mesh tests, but it is NOT a mesh bug): a subject whose trie walk ends
+    /// on an INTERIOR node — i.e. a strict prefix of some wildcard subscription — dereferenced a default
+    /// `SubjectBlock`, whose arrays are null because PublishLocked only assigns blocks to nodes that
+    /// actually hold subscriptions. In the delivery path that throw is caught by the connection loop and
+    /// turned into CLOSE(ProtocolViolation), so a client publishing "a" while anyone anywhere subscribed
+    /// "a.*" got its connection killed. Correct answer: no match, connection alive.
+    /// </summary>
+    [Fact]
+    public async Task Publish_To_Prefix_Of_A_Wildcard_Sub_Is_Not_Fatal()
+    {
+        var (server, clients) = await SpawnAsync(2);
+        try
+        {
+            int hits = 0;
+            clients[1].Subscribe("pref.*", _ => Interlocked.Increment(ref hits));
+            Assert.True(await WaitUntil(() => server.HasMatchingSubscriptions("pref.a"),
+                "wildcard never registered", 5_000));
+
+            // The prefix itself: must NOT match "pref.*", and must not kill the publisher.
+            clients[0].Publish("pref");
+            Assert.True(await clients[0].PingAsync(), "publisher conn died on a prefix publish");
+            Assert.Equal(0, Volatile.Read(ref hits));
+
+            // ...and the trie stays usable afterwards (the throw used to poison the session).
+            clients[0].Publish("pref.deep");
+            Assert.True(await WaitUntil(() => Volatile.Read(ref hits) == 1,
+                "wildcard lost its own legitimate match", 5_000));
+            // Probing (ops/tests) walks the same interior node as publishing does.
+            Assert.False(server.HasMatchingSubscriptions("pref"));
+            Assert.True(server.HasMatchingSubscriptions("pref.x"));
+            Assert.Equal(0, Volatile.Read(ref server.Stats.ProtocolErrorCloses));
+        }
+        finally
+        {
+            await CleanupAsync(server, clients);
+        }
+    }
+
     [Fact]
     public async Task TailUnsub_StopsAfterMaxDeliveries()
     {

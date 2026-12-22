@@ -95,6 +95,23 @@ public sealed class Server : IAsyncDisposable
         get { lock (_routesLock) { int n = 0; foreach (var r in _routes) if (r.Established) n++; return n; } }
     }
 
+    // M9 mesh observability. These are deliberately tiny wrappers over internal state: the Router and
+    // Route types are internal (the library's public surface is Server/client/protocol), and "is my
+    // mesh converging" is a question that must be answerable from outside the assembly — by tests now,
+    // and by /varz in P5.
+    /// <summary>Snapshot rebuilds so far — the DESIGN §13.1 announce-storm risk made measurable.</summary>
+    public long MeshRebuilds => Router?.SnapshotRebuilds ?? 0;
+    /// <summary>Interest rows this node holds on behalf of peers (what it will forward).</summary>
+    public int MeshInterestRows
+    {
+        get { lock (_routesLock) { int n = 0; foreach (var r in _routes) n += r.InterestRows; return n; } }
+    }
+    /// <summary>(subject, queue) pairs this node has announced outward, summed over live links.</summary>
+    public int MeshAnnouncedRows
+    {
+        get { lock (_routesLock) { int n = 0; foreach (var r in _routes) n += r.AnnouncedRows; return n; } }
+    }
+
     /// <summary>Drain mode (M5): accepting no new connections, every conn gets CLOSE(Shutdown)
     /// after its delivery backlog; /healthz answers 503. Readers KEEP parsing until the conn
     /// closes — hard-stopping them is StopAsync's job, not drain's (a stopped parse loop
@@ -295,9 +312,28 @@ public sealed class Server : IAsyncDisposable
         // a peer that has nothing to drain, and reported routes as clients. Mesh size is RouteCount.
     }
 
-    /// <summary>Hook for P2 (interest propagation): called on the route's reader task the moment a
-    /// session is negotiated and not superseded. P1 only records the join.</summary>
-    internal void RouteEstablished(Route route) => _ = route;
+    /// <summary>M9 P2 hook: local interest changed → tell every live route. Called outside the router's
+    /// writer lock (see Router.FlushMesh) and must never block: Route.Announce only encodes and
+    /// enqueues onto that peer's own delivery lane.</summary>
+    internal void AnnounceMesh(bool present, string subject, string? queue)
+    {
+        lock (_routesLock)
+        {
+            foreach (Route r in _routes)
+                if (r.Established)
+                    r.Announce(subject, queue, present);
+        }
+    }
+
+    /// <summary>M9 P2: a route that just completed the handshake (first join, or a re-dial after a
+    /// flap) replays the CURRENT local interest set. Without this, a subscription that predates the
+    /// link is invisible mesh-wide forever — the exact failure M5's replay-on-reconnect exists to
+    /// prevent, promoted to server↔server (docs/CLUSTERING.md D6).</summary>
+    internal void RouteEstablished(Route route)
+    {
+        foreach ((string subject, string? queue) in Router.LocalInterest())
+            route.Announce(subject, queue, present: true);
+    }
 
     /// <summary>Mesh introspection (also the P1 test handle): one line per link.</summary>
     public string RoutesDump()
