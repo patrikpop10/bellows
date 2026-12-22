@@ -49,6 +49,21 @@ case "$(uname -m)" in
   *) die "unsupported arch: $(uname -m) (matrix: linux-x64, linux-arm64 — M8)" ;;
 esac
 
+# CPU floor (M8 — docs/PORTABILITY.md §1/§3, measured on masked CPUs): the published linux-x64
+# binary is NativeAOT's own baseline, x86-64-v2 = SSE4.2 + POPCNT (Nehalem, 2008+). The binary
+# does self-check and refuses with SIGABRT on older silicon, but that arrives as a bare
+# "missing instruction sets" line AFTER the download — saying why here costs one grep.
+# x86-64 only: the arm64 baseline is an untested cell (§4), so this script must not invent a floor
+# for it.
+if [ "$RID" = linux-x64 ] && [ -r /proc/cpuinfo ]; then
+  FLAGS=$(grep -m1 -E '^(flags|features)' /proc/cpuinfo || true)
+  # word-exact, not substring: cpuinfo tokens are space-delimited and a substring test would
+  # happily accept a hypothetical sse4_2x.
+  if ! { grep -qw sse4_2 <<<"$FLAGS" && grep -qw popcnt <<<"$FLAGS"; }; then
+    die "CPU lacks SSE4.2/POPCNT (x86-64-v2 floor) — the published binary needs Nehalem (2008) or newer; see docs/PORTABILITY.md"
+  fi
+fi
+
 # glibc floor: the binary needs symbol versions up to GLIBC_2.34. musl can never
 # load it (dynamic-linker mismatch), so fail with a pointer instead of a loader error.
 LDD_INFO=$(ldd --version 2>/dev/null | head -n1 || true)

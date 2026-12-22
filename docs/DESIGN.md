@@ -224,7 +224,7 @@ addendum for the reactor lands before merge, toolkit-style.)
 | **M5 — Ops surface** ✅ | `/varz`+`/healthz` mini-HTTP (no framework, hand-rolled static JSON), B15 fixed-bucket latency histograms on both engines, graceful drain (SIGTERM → stop accept → backlog → `CLOSE(Shutdown)` → FIN, both engines), client `AutoReconnect` with full subscription replay (sids stable, queues preserved), flag>env>default config, `docs/OPS.md` (systemd unit, memory formula, slow-consumer loop) | ADR §21: ops port ships DISABLED by default (data-plane isolation beats convenience; healthz has no in-band equivalent). Gate: 8-min churn soak clean (RSS plateau, zero outstanding, p99 stable) + SIGTERM drain live-check ✅; **the §7 12-h soak is scheduled as the M6 entry run, not waived** |
 | **M6 — Hardening & 1.0-rc** 🚧 | fuzz soak harness + wire-abuse fuzzer (`tools/Bellows.Stress`: `fuzz` 80 M iters both decoders PASS, `wire` garbage-over-sockets PASS, `churn` 10 k-conn PASS w/ exact conservation); `docs/MEMORY-MODEL.md` (every cross-thread edge fence-tabled); CLI publishes NativeAOT (2.7 MB, baseline ISA) + JIT↔AOT interop green; CI matrix: ISA-masked legs (no-AVX-512/2/AVX) + linux-arm64 AOT leg + stress jobs; hot-path gate measured: reactor **0.45 B/delivery** (floor noise), BCL 22 B/delivery (async socket machinery — documented, not hidden); `docs/USAGE.md` | suite 133/133; fuzz/churn/wire gates PASS locally; remote CI legs: ISA-matrix (6/6), build-test ×2, interop, stress, win/arm64/x64 AOT smokes ALL GREEN on main — and the arm64 run exposed the per-arch `epoll_event` ABI bug (§23/MEMORY-MODEL R5) the matrix exists to catch. **Final gate: 12-h soak** — first run's evidence lost to a `/tmp` wipe (reboot, 2026-12-19); harness now repo-resident (`scripts/soak.sh`, artifacts in `soak-artifacts/`), re-running since 2026-12-22 00:05 against the shipped artifact `0.1.4+23b84c2` (steady flow + 64-way churn + 60 s `/varz` telemetry + self-heal + SIGTERM drain rc==0 assertion). Closes ~12:05 on the 22nd: RSS plateau (intern-arena growth exempt by §4 formula), `pool_outstanding`→0 at quiescence, zero slow/perr/auth deltas, drain 0 |
 | **M7 — Release engineering** ✅ | GitHub Releases pipeline: tag push → publish NativeAOT artifacts (`bell-<os>-<arch>.tar.gz` per platform: linux-x64, linux-arm64, win-x64) + SHA-256 `checksums.txt` + generated CHANGELOG from commit log; version stamped from git tag into binary (`bell --version` → tag + commit); CI downloads each published asset and runs it (`bell serve` → `bell ping` → clean SIGTERM drain) | a `vX.Y.Z` tag yields a release whose assets all self-verify in CI; `bell --version` matches the tag; checksums published and verified; no manual steps |
-| **M8 — Portability across machines (AOT matrix)** | the §9 ISA story turned into per-machine evidence: x86-64 builds at v1/v2/v3 instruction-set baselines + linux-arm64; ISA-masked runs (Simu/BIOS-style `Anvil.Interop` mask overrides, mirroring Anvil §11.2 playbook) prove the SIMD ladder falls back instead of faulting; real-hardware spot checks — at least one no-AVX2 x86 box (or VM) and one ARM64 (cloud runner / Pi / qemu-aarch64-user as last resort, labeled honestly); results + reproductions in `docs/PORTABILITY.md` | every matrix cell: `bell serve` starts, AotSmoke passes, live loopback handshake+fan-out+drain clean; zero SIGILL/SIGSEGV on masked runs; PORTABILITY.md lists CPU features per cell, glibc floor, known-untested gaps |
+| **M8 — Portability across machines (AOT matrix)** 🚧 | the §9 ISA story turned into per-machine evidence: x86-64 builds at v1/v2/v3 instruction-set baselines + linux-arm64; ISA-masked runs (Simu/BIOS-style `Anvil.Interop` mask overrides, mirroring Anvil §11.2 playbook) prove the SIMD ladder falls back instead of faulting; real-hardware spot checks — at least one no-AVX2 x86 box (or VM) and one ARM64 (cloud runner / Pi / qemu-aarch64-user as last resort, labeled honestly); results + reproductions in `docs/PORTABILITY.md` | every matrix cell: `bell serve` starts, AotSmoke passes, live loopback handshake+fan-out+drain clean; zero SIGILL/SIGSEGV on masked runs; PORTABILITY.md lists CPU features per cell, glibc floor, known-untested gaps. **Local gate MET** (§24): 43 cells × {native AVX2 host, qemu core2duo/Nehalem/Haswell} × {default, v2, v3, v4} — every at-or-above cell runs 58/58 + live serve/ping/pub-sub/drain rc=0, every below-floor cell refuses with rc=134 **and** the gate message (message asserted, because an unhandled test abort shares that exit code), zero SIGILL anywhere; shipped floor measured as **x86-64-v2** and shown to be the *toolchain's*, not ours (the JIT lane refuses the same CPU). **Open before ✅:** the `portability-matrix` CI leg observed green on a push, and the v4-positive cell, which needs real AVX-512 silicon (qemu TCG masks AVX-512 even on its Cascadelake model — verified by raw CPUID, so it cannot substitute) |
 | **M9 — Clustering (route mesh)** | the §11 hooks made real, NATS-core-style: BWP `CAP_ROUTE` + a route session (`Runtime/Route`): servers dial a static mesh (`--routes host:port,…`); routes carry no client state machine — a WELCOME'd peer announcing its local subscription set (`RSUB`/`RUNSUB` additive OPTIONAL kinds, §10 versioning) so fan-out is cross-mesh-aware without forwarding blind; per-route interest tables built from announcements; **loop detection via the reserved `MessageRef.origin` slot** (originating route id — a message never re-enters its origin); **heartbeat pattern**: every route runs interval PING/PONG with `pingMax` misses (same HELLO-advertised fields as clients) — a missed route is torn, re-dialed with backoff, and **fully re-announced on reconnect: exactly the M5 client reconnect/replay state machine promoted to server↔server**; queue-group membership spans the mesh (remote members join the round-robin; §13 χ² balance applies cluster-wide); one account per mesh, at-most-once preserved end-to-end | 3-node local cluster: cross-node conservation exact for pub/sub; new sub visible mesh-wide < 100 ms; kill -9 one node mid-traffic → surviving clients (M5 reconnect) resume flow, loss ≤ in-flight window, no dupes; route flap 100× (restart one node in a loop) → zero `LiveBlocks` drift, announcements converge after every flap; queue delivery balanced across nodes (χ²); `/varz` exposes route table + per-route heartbeat age |
 
 Deferred to post-1.0, in order of leverage: **NATS ingest bridge** (revives the retained M0 text parser —
@@ -819,3 +819,74 @@ Findings:
 Deviation: §7 said "no manual steps" — true for the pipeline; `git tag` remains the manual
 release decision by design. Release-notes depth (breaking-changes sections etc) is deferred;
 the changelog-is-git-log form is honest for 0.x.
+
+---
+
+## 24. M8 outcome notes (portability ladder measured, verified on this machine)
+
+Shipped: `IlcInstructionSet` as a **build input** (AotSmoke's ilc argument pair replaced by the
+SDK property, x64-guarded — arm64 legs must never receive x86 set names, §23's lesson; CLI keeps no
+flag so its baseline stays the toolchain floor), `scripts/portability-matrix.sh` (43 cells, exit 0
+only on full agreement), `ci.yml` `portability-matrix` leg running that same script (no second copy
+of the ladder logic in YAML), `docs/PORTABILITY.md`, `tools/cpuflags.c` (raw CPUID oracle), an
+x86-64-v2 CPU check in `install.sh` before the download, `bell --version` reporting the real host,
+and AotSmoke growing two count-gated registration checks (56 → 58).
+
+Measured (Alder Lake i9-12900K: AVX2 yes, AVX-512 no; SDK 11.0.101, ilcompiler 11.0.1):
+
+- **The shipped floor is x86-64-v2** (SSE4.2 + POPCNT, Nehalem-2008+). Not assumed — the default
+  binary refuses `core2duo` and runs `Nehalem` (58/58 + live traffic), and the explicit `v2` build is
+  byte-size-identical to it (7.3 MB, vs 7.4 MB at v3/v4).
+- **The floor is the toolchain's, not Bellows'.** The JIT lane (`dotnet Bellows.Cli.dll`) aborts on the
+  same `core2duo` CPUID with the same instruction-set text, so "ship a JIT fallback for old hardware"
+  is not available in .NET 11. glibc need is `GLIBC_2.34` identically at every baseline (ISA choice
+  does not move the libc floor; build host was 2.44 — release assets build on 2.39-era runners).
+- **The SIMD ladder falls back in a compiled artifact** — the row that matters: `x86-64-v2` AotSmoke
+  runs the whole conformance suite (live handshake, ring echo, pool, router fan-out, epoll reactor) on
+  a CPU with **no AVX of any kind**, and the optimistic wider paths still light up where present
+  (`Nehalem` vs `Haswell` both green). This is the AOT analogue of the §22/§23 `DOTNET_Enable*`
+  JIT masks, applied to what users actually download.
+- **Baselines refuse gracefully, and the refusal is checkable**: rc=134 +
+  "missing one or more of the …" text, never SIGILL (132) — zero 132s across 43 cells.
+
+Findings:
+
+- **rc=134 is overloaded, and the first harness had a real false-pass hole in both directions.**
+  An unhandled exception in the smoke also exits 134 (SIGABRT): a crashing binary would have been
+  recorded as a *correct ISA refusal*. Separately, the live cells trusted "ping answered on my port"
+  while their own `serve` had died on `Address already in use` — a broker orphaned by an earlier run
+  answered instead, so `ping=1 flow=1` was borrowed evidence (it took a `local port=$2 sub=…$port…`
+  set -u crash to expose it: bash expands every word before the builtin runs, so `port` was still
+  unset). Cells now require the refusal *message*, allocate only verified-free ports, and assert
+  `kill -0` on their own pid (`ours=1`) before believing a round-trip. Lesson generalizes: a gate that
+  keys on an exit code is asserting less than it looks like.
+- **Emulation is a valid masked-CPU oracle only with CPUID proof.** `qemu-x86_64 -cpu` cells were
+  verified against raw CPUID rather than model names, which caught that **TCG masks AVX-512 even on
+  its Cascadelake-Server model** (`avx512f=0`): the v4 cells therefore prove the gate refuses
+  correctly but cannot prove a v4 binary works. Named as a gap instead of reported as a pass. (The
+  probe itself had to be written bit-guarded — an unguarded `xgetbv` SIGILLs on core2duo/Nehalem,
+  which is a bug in the instrument, not a finding about the CPU.)
+- **A timeout race and an ISA refusal look identical from a test harness.** One masked cell failed
+  1/25 with an anonymous `System.TimeoutException`: AotSmoke gated fan-out registration on
+  `HasMatchingSubscriptions`, which goes true on the FIRST matching sub, so under 10–20× slower
+  emulated execution a publish could legally precede the second SUB and the later 15 s delivery wait
+  timed out on a fault the test invented (§3's count-gate doctrine, re-earned rather than re-stated).
+  Registration is now `LiveSubscriptions >= N` with a budget that returns instantly, and waits are
+  named on timeout. Retest: 0/30 on the previously failing cell.
+- **`RuntimeFeature.IsDynamicCodeSupported` is a compile-time constant**, so any `PublishAot` project's
+  managed dll self-reports "no dynamic code" even when JIT-executed — which made `bell --version`
+  label the JIT lane `(linux-x64, aot)` and quietly falsified the M7 release contract (§23) for every
+  dev/CI invocation through `dotnet`. Minimal repro confirms it is the toolchain, not the CLI's build.
+  The probe is now the host process name; `Assembly.Location` (the obvious alternative) is IL3000 and
+  the repo's analyzer-as-errors gate refused it, which is that gate doing its job.
+- Environment rules from the handover (§5) cost nothing only when believed: `pkill -f PATTERN`
+  self-matched my own shell again this session (killed the tool command mid-soak-inspection), and
+  `zsh` does not word-split unquoted variables, which silently collapsed a probe loop into one
+  bogus iteration. Bracket trick / bash-explicit loops / resolve-then-kill remain mandatory.
+
+Deviation: §7 asked for "real-hardware spot checks — at least one no-AVX2 x86 box (or VM)". Delivered
+as CPUID-verified qemu TCG masks plus one real AVX2 machine (native); no pre-2008 physical box was
+available, so sub-v2 behavior is emulated-only, and the `armv8.x-a` baselines were never passed to ilc
+(arm64 legs still build at the toolchain default). Both are listed as named gaps in PORTABILITY §6
+rather than rounded up to coverage — the honesty rule (§1) applies to the coverage table too. M8 stays
+🚧 until the CI leg is observed green and the v4-positive cell runs on real AVX-512 silicon.

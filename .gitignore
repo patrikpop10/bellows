@@ -17,3 +17,8 @@ bell-*.zip
 bell-*.sha256
 
 soak-artifacts/
+portability-artifacts/
+# the M8 matrix deliberately runs binaries that SIGABRT at the ISA gate; if a host's core_pattern
+# writes into the tree rather than respecting ulimit -c 0, these must never reach a commit.
+*.core
+core.*

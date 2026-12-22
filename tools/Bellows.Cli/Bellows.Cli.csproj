@@ -4,7 +4,12 @@
     <IsPackable>false</IsPackable>
     <RootNamespace>Bellows.Cli</RootNamespace>
     <!-- M6: the CLI IS the product binary (serve/bench/sub/pub) — it must publish AOT clean.
-         Baseline ISA on purpose (portability floor, M8); AotSmoke carries the v3 build. -->
+         M8 locks the reasoning: with no IlcInstructionSet here, ilc emits its own x64 floor,
+         which is x86-64-v2 (SSE4.2+POPCNT) — MEASURED in docs/PORTABILITY.md: this binary aborts
+         on a pre-SSE4.2 CPU via the runtime gate and runs on Nehalem (2008) and up, while Anvil's
+         AVX2/AVX-512 light-up stays behind dynamic checks. The portability matrix builds higher
+         baselines explicitly (-p:IlcInstructionSet=x86-64-vN); nothing here may pin a new floor
+         without re-reading that doc. -->
     <PublishAot>true</PublishAot>
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
   </PropertyGroup>

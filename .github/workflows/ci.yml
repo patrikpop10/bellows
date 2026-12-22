@@ -96,6 +96,32 @@ jobs:
       - name: Run smoke
         run: ./tests/Bellows.AotSmoke/bin/Release/net11.0/${{ matrix.rid }}/publish/Bellows.AotSmoke${{ matrix.os == 'windows-2022' && '.exe' || '' }}
 
+  # M8 gate (DESIGN §7): the AOT ISA ladder. scripts/portability-matrix.sh builds the CLI + AotSmoke
+  # at every x86-64 baseline and runs each through real CPUs (host) and CPUID-accurate masked CPUs
+  # (qemu TCG: core2duo <floor, Nehalem =v2, Haswell =v3). Two things are asserted per cell, both
+  # directions: at-or-above the baseline the FULL suite + live serve→ping→pub/sub→SIGTERM-drain must
+  # pass; below it the binary must refuse via NativeAOT's startup gate (rc=134) and NEVER SIGILL
+  # (rc=132). The masked run on a no-AVX CPU is the proof the SIMD ladder falls back — the same
+  # playbook as the isa-matrix job above, applied to compiled artifacts instead of the JIT.
+  portability-matrix:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang qemu-user
+      - name: Build + run the ladder
+        run: bash scripts/portability-matrix.sh core2duo Nehalem Haswell
+      - name: Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: portability-matrix-${{ github.run_number }}
+          path: portability-artifacts/matrix-*/
+          if-no-files-found: warn
+
   # M6 gate: JIT<->AOT interop — the CLI publishes AOT, then AOT server <-> JIT client and
   # JIT server <-> AOT client round-trips (B2: conformance is self-referential, so we over-
   # engineer it; this job is the protocol meeting across compilation modes).

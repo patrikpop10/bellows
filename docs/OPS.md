@@ -16,6 +16,23 @@ Configuration precedence: **flag > env > default**. Env names: `BELLOWS_PORT`, `
 want more; see OPS §6 drain). (`--ops-port`/`BELLOWS_OPS_PORT`: `-1`/unset = disabled, `0` = ephemeral —
 the bound port is printed at startup and served at `/varz`.)
 
+### CPU floor: the binary needs x86-64-v2 (M8)
+
+`bell` linux-x64 requires **SSE4.2 + POPCNT** (Nehalem, 2008+). That floor is NativeAOT's own — the
+JIT path refuses the same CPU identically, so there is no old-hardware workaround to reach for.
+Failure is deliberately boring: the process exits **immediately, before binding any port**, with
+
+```
+The current CPU is missing one or more of the following instruction sets: SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT
+```
+
+(rc=134 via `abort`, never a SIGILL — no partial startup, no corrupted state). Two cautions when
+reading that line: it is the *baseline's dependency chain*, not a bit-exact report of what the CPU
+lacks (measured: a CPU that has SSE4.1 still gets SSE4.1 listed), and rc=134 is also what an
+unhandled exception produces — so confirm the text, not just the code. `scripts/install.sh` checks
+`/proc/cpuinfo` and refuses before downloading. Evidence, ladder, and named gaps:
+`docs/PORTABILITY.md`.
+
 ### Single server per machine (M8)
 
 `bell serve` takes a machine-wide advisory lock (`bellows.serve.lock` in the temp dir — `/tmp` by

@@ -9,11 +9,17 @@
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
   </PropertyGroup>
 
-  <ItemGroup Condition="$(RuntimeIdentifier.StartsWith('linux-x64')) Or $(RuntimeIdentifier.StartsWith('win-x64')) Or ('$(RuntimeIdentifier)' == '' And $([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()) == 'X64')">
-    <!-- x86-only flag: ilc on arm64 rejects it (M6 CI). Baseline ISA elsewhere. -->
-    <IlcArg Include="--instruction-set" />
-    <IlcArg Include="x86-64-v3" />
-  </ItemGroup>
+  <!-- M8: the ISA baseline is a build INPUT, not a per-project constant. This project defaults to
+       x86-64-v3 because its job is to prove the WIDEST x64 baseline the toolchain emits still
+       executes; the portability matrix overrides it per leg with -p:IlcInstructionSet=x86-64-vN
+       (scripts/portability-matrix.sh, ci.yml portability-matrix). IlcInstructionSet is the SDK's own
+       property — Microsoft.NETCore.Native.targets turns it into the ilc instruction-set argument,
+       which also lets ilc's `-name` groups (armv8.N-a) flow on arm64 legs.
+       The x64 guard is load-bearing: x86-64-vN is rejected by ilc on arm64 (M6 CI), so non-x64
+       publishes must fall back to the toolchain's own baseline. -->
+  <PropertyGroup Condition="$(RuntimeIdentifier.StartsWith('linux-x64')) Or $(RuntimeIdentifier.StartsWith('win-x64')) Or ('$(RuntimeIdentifier)' == '' And $([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()) == 'X64')">
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == ''">x86-64-v3</IlcInstructionSet>
+  </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="../../src/Bellows/Bellows.csproj" />

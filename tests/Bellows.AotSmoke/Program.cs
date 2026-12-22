@@ -12,6 +12,31 @@ void Check(bool ok, string name)
     if (!ok) { failures++; Console.Error.WriteLine($"FAIL: {name}"); }
 }
 
+// Convergence helpers (M6 doctrine §3, re-earned by the M8 qemu matrix). Two rules:
+//  * Registration is gated on the live COUNT, never a match-probe: HasMatchingSubscriptions(x) goes
+//    true on the FIRST matching sub, so a wildcard pair can publish before the second SUB lands and
+//    the message is legally dropped (at-most-once) — the test then times out on a fault it invented.
+//  * Budgets return the instant the condition holds, so a generous number only buys patience on
+//    starved or emulated hosts (qemu TCG runs these conns an order of magnitude slower), and the
+//    failure it does not prevent must be NAMED. An anonymous TimeoutException abort (rc=134) is
+//    indistinguishable from the ISA startup gate's own 134 — that cost a matrix cell its truth.
+async Task<bool> RegisteredAsync(Bellows.Runtime.Server s, int count, int budgetMs)
+{
+    var deadline = Environment.TickCount64 + budgetMs;
+    while (s.LiveSubscriptions < count)
+    {
+        if (Environment.TickCount64 >= deadline) return false;
+        await Task.Delay(10);
+    }
+    return true;
+}
+
+async Task DeliveredAsync(Task t, int budgetMs, string name)
+{
+    try { await t.WaitAsync(TimeSpan.FromMilliseconds(budgetMs)); }
+    catch (TimeoutException) { Check(false, $"{name} (delivery wait)"); }
+}
+
 // 1. control frames
 Expect("PING\r\n", FrameKind.Ping);
 Expect("PONG\n", FrameKind.Pong);
@@ -90,9 +115,17 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
             Check(client.Server?.ServerId == "bellows-01", "AOT client handshook BWP server");
             client.Subscribe("aot.probe", m => tcs.TrySetResult(m));
             client.Publish("aot.probe", "ping-aot"u8, replyTo: "_INBOX.aot");
-            var msg = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            Check(msg.Payload.SequenceEqual("ping-aot"u8), "AOT ring echo payload");
-            Check(msg.ReplyTo == "_INBOX.aot", "AOT echo inline reply");
+            // Named, not naked: an unattributed TimeoutException aborts the process with rc=134,
+            // which is ALSO the code NativeAOT's ISA gate uses — the M8 matrix must be able to tell
+            // "this CPU can't run the binary" from "this check lost a race".
+            Bellows.Client.BellowsMessage? msg = null;
+            try { msg = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(15)); }
+            catch (TimeoutException) { Check(false, "AOT ring echo payload (delivery wait)"); }
+            if (msg is not null)
+            {
+                Check(msg.Payload.SequenceEqual("ping-aot"u8), "AOT ring echo payload");
+                Check(msg.ReplyTo == "_INBOX.aot", "AOT echo inline reply");
+            }
             Check(await client.PingAsync(), "AOT ping/pong");
         }
         Check(server.Pool.Outstanding == 0, "AOT MsgBuf debt drained");
@@ -114,12 +147,10 @@ foreach ((string name, byte[] bytes) in Bellows.Protocol.Wire.Goldens.Vectors)
         var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         s1.Subscribe("aot.metrics.*", _ => { if (Interlocked.Increment(ref hits) == 3) both.TrySetResult(); });
         s2.Subscribe("aot.metrics.cpu", _ => { if (Interlocked.Increment(ref hits) == 3) both.TrySetResult(); });
-        var ready = Environment.TickCount64 + 5000;
-        while (!server.HasMatchingSubscriptions("aot.metrics.cpu") && Environment.TickCount64 < ready)
-            await Task.Delay(5);
+        Check(await RegisteredAsync(server, 2, 20_000), "AOT fan-out: both SUBs live (count gate)");
         pub.Publish("aot.metrics.cpu", "c"u8);
         pub.Publish("aot.metrics.mem", "m"u8);
-        await both.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        await DeliveredAsync(both.Task, 15_000, "AOT cross-conn + trie fan-out");
         Check(Volatile.Read(ref hits) == 3, "AOT cross-conn + trie fan-out");
         Check(server.Pool.Outstanding == 0, "AOT router pool drained");
     }
@@ -146,11 +177,9 @@ if (Anvil.Interop.Os.IsLinux)
         var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         r1.Subscribe("aot.epoll.*", _ => { if (Interlocked.Increment(ref hits) == 2) both.TrySetResult(); });
         r2.Subscribe("aot.epoll.cpu", _ => { if (Interlocked.Increment(ref hits) == 2) both.TrySetResult(); });
-        var ready = Environment.TickCount64 + 5000;
-        while (!server.HasMatchingSubscriptions("aot.epoll.cpu") && Environment.TickCount64 < ready)
-            await Task.Delay(5);
+        Check(await RegisteredAsync(server, 2, 20_000), "reactor fan-out: both SUBs live (count gate)");
         pub.Publish("aot.epoll.cpu", "ep"u8);
-        await both.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        await DeliveredAsync(both.Task, 15_000, "reactor cross-worker fan-out");
         Check(Volatile.Read(ref hits) == 2, "reactor cross-worker fan-out");
         Check(await pub.PingAsync(), "reactor PING/PONG");
         // control frames ride the same delivery ring: hammer a saturated writer then close cleanly

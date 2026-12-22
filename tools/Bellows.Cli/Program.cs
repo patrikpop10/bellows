@@ -30,8 +30,16 @@ if (args[0] is "--version" or "version")
     var asm = typeof(Program).Assembly;
     string info = asm.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion
                   ?? asm.GetName().Version?.ToString(3) ?? "dev";
-    Console.WriteLine($"bell {info} ({System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier}, " +
-        $"{(System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported ? "jit" : "aot")})");
+    // The aot|jit label describes the HOST, not the build. PublishAot turns
+    // RuntimeFeature.IsDynamicCodeSupported into a compile-time constant (false), so the managed
+    // dll run via `dotnet Bellows.Cli.dll` — the JIT lane of ci.yml's jit-aot-interop job and the
+    // documented dev workflow — self-reported "aot" (M8 finding, docs/PORTABILITY.md §5).
+    // Assembly.Location would say the same thing but is IL3000 under this repo's AOT-as-errors gate,
+    // so the probe is the host executable's name: `dotnet …dll` runs inside the CLR host, a published
+    // apphost/binary runs as itself.
+    string host = System.IO.Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? string.Empty);
+    string mode = host.Equals("dotnet", StringComparison.OrdinalIgnoreCase) ? "jit" : "aot";
+    Console.WriteLine($"bell {info} ({System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier}, {mode})");
     return 0;
 }
 
