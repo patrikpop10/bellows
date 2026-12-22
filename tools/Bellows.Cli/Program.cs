@@ -95,6 +95,9 @@ void PrintUsage()
           bell serve  [--port 4222] [--token T] [--max-payload N] [--id NAME]
                       [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N]
                       [--auth-ms N] [--f]        (--f: replace the running serve, see stop)
+                      [--routes h1:p1,h2:p2] [--route-port N] [--route-token T]
+                      (M9 mesh: --routes dials peers as routes; --route-token is REQUIRED with it,
+                       --route-port defaults to --port+1, and every node needs a distinct --id)
           bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]
           bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port] [--token T]
           bell req    SUBJECT [MESSAGE] [--url host:port] [--token T]
@@ -148,10 +151,17 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
         System.Threading.ThreadPool.SetMinThreads(Math.Max(64, minW), Math.Max(64, minC));
 
     // config discipline (DESIGN §1/B14): flags win, env fills gaps — no files, no reflection,
-    // nothing dynamic; a container needs exactly these six knobs.
+    // nothing dynamic; a container needs exactly these knobs.
     string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;
     string? Flag(string name, string envName) =>
         o.TryGetValue(name, out string? v) && v is not null ? v : Env(envName);
+
+    // M9 mesh config. "host:port,host:port"; a bare "host" dials this node's own port+1, the derived
+    // route-port convention (ServerConfig.RoutePort), so a homogeneous deployment needs no per-peer
+    // port bookkeeping.
+    string[] routes = (Flag("routes", "BELLOWS_ROUTES") ?? "")
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    string? routeToken = Flag("route-token", "BELLOWS_ROUTE_TOKEN");
 
     var cfg = new ServerConfig
     {
@@ -163,7 +173,19 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
         PinWorkers = o.ContainsKey("pin") || Env("BELLOWS_PIN") is not null,
         OpsPort = int.TryParse(Flag("ops-port", "BELLOWS_OPS_PORT"), out int ops) ? ops : -1,
         AuthTimeoutMs = int.Parse(Flag("auth-ms", "BELLOWS_AUTH_MS") ?? "1000"),
+        Routes = routes,
+        RouteToken = routeToken,
+        RoutePort = int.TryParse(Flag("route-port", "BELLOWS_ROUTE_PORT"), out int rp) ? rp : -1,
     };
+    if (routes.Length > 0 && Flag("id", "BELLOWS_ID") is null)
+        Console.Error.WriteLine($"bell serve: mesh needs distinct --id per node (link ownership); using '{cfg.ServerId}'");
+    if (routes.Length > 0 && string.IsNullOrEmpty(routeToken))
+    {
+        // Exit code 2 = usage/config error, the same contract as a bad --port: a silently open mesh
+        // lane is worse than a refused start.
+        Console.Error.WriteLine("bell serve: routing needs a route credential — --route-token / BELLOWS_ROUTE_TOKEN (an unauthenticated mesh lane lets any peer join and learn every subject)");
+        return 2;
+    }
     if ((Flag("max-payload", "BELLOWS_MAX_PAYLOAD") is string mp))
         cfg = cfg with { MaxPayload = int.Parse(mp) };
 

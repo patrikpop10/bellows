@@ -127,14 +127,14 @@ post-M9 performance item, not a correctness one), and no new `CLOSE` reasons (a 
 
 ## 7. Work breakdown
 
-| phase | deliverable | gate |
-|---|---|---|
-| **P0 — wire** | `RSUB`/`RUNSUB` kinds + `CAP_ROUTE` bit in the codec structs, encode+decode round-trip, golden vectors regenerated (`tools/Bellows.GenGoldens`), fuzz legs cover the new kinds | goldens green in `Bellows.Tests` + `Bellows.AotSmoke`; §12 table updated; a pre-M9 decoder still skips the frames (interop asserted both directions, like the chat-bus P4 test) |
-| **P1 — route session** | `Runtime/Route` conn type (no client state machine), dialer + listener grant path, `--routes`/`--route-token` config, `RouteTable` in `Server` | two nodes join and stay up; heartbeat frames observed; a client-capability peer is *not* granted the route; zero `LiveBlocks` drift on a join/leave cycle |
-| **P2 — interest** | `RSUB`/`RUNSUB` emit on local SUB/UNSUB, per-route inbound interest table (interned ids), **batched** COW application | new sub visible mesh-wide < 100 ms (measured, not assumed); announce storm of N subs → bounded rebuild count (assert the coalescing) |
-| **P3 — forwarding** | cross-node `PUB` fan-out with origin-slot loop filter, at-most-once preserved, no dupes | 3-node conservation exact for pub/sub incl. wildcard and reply subjects; A→B→A bounce proven impossible with stale interest injected on purpose |
-| **P4 — liveness** | M5 reconnect machine lifted: miss count → tear → backoff redial → full re-announce both directions | 100× route flap → zero `LiveBlocks` drift + interest set == local set after every flap; kill -9 one node mid-traffic → clients resume flow, loss ≤ in-flight window, no dupes |
-| **P5 — queues + ops** | mesh-wide queue round-robin, `/varz` route table + heartbeat age, CLI/docs | χ² balance across nodes; `docs/CLUSTERING.md` §9 records measured numbers; OPS/USAGE/README/DESIGN §7 row flipped on evidence |
+| phase | deliverable | gate | state |
+|---|---|---|---|
+| **P0 — wire** | `RSUB`/`RUNSUB` kinds + `CAP_ROUTE` bit in the codec structs, encode+decode round-trip, golden vectors regenerated (`tools/Bellows.GenGoldens`), fuzz legs cover the new kinds | goldens green in `Bellows.Tests` + `Bellows.AotSmoke`; §12 table updated; a pre-M9 decoder still skips the frames (interop asserted both directions, like the chat-bus P4 test) | ✅ 3 vectors, 6 codec tests, suite 143, fuzz 3 M PASS, AotSmoke 64/64 (count is 43 + 2/vector) |
+| **P1 — route session** | `Runtime/Route` conn type (no client state machine), dialer + listener grant path, `--routes`/`--route-token` config, `RouteTable` in `Server` | two nodes join and stay up; heartbeat frames observed; a client-capability peer is *not* granted the route; zero `LiveBlocks` drift on a join/leave cycle | ✅ 6 tests (join ×2 engines, client-refusal, wrong token, duplicate id, no-credential start) + `scripts/mesh-check.sh`: **3 real nodes, routes_up 2/2/2, both links `dir:out` on the lowest id, drains rc=0** |
+| **P2 — interest** | `RSUB`/`RUNSUB` emit on local SUB/UNSUB, per-route inbound interest table (interned ids), **batched** COW application | new sub visible mesh-wide < 100 ms (measured, not assumed); announce storm of N subs → bounded rebuild count (assert the coalescing) | ⏳ |
+| **P3 — forwarding** | cross-node `PUB` fan-out with origin-slot loop filter, at-most-once preserved, no dupes | 3-node conservation exact for pub/sub incl. wildcard and reply subjects; A→B→A bounce proven impossible with stale interest injected on purpose | ⏳ |
+| **P4 — liveness** | M5 reconnect machine lifted: miss count → tear → backoff redial → full re-announce both directions | 100× route flap → zero `LiveBlocks` drift + interest set == local set after every flap; kill -9 one node mid-traffic → clients resume flow, loss ≤ in-flight window, no dupes | ⏳ |
+| **P5 — queues + ops** | mesh-wide queue round-robin, `/varz` route table + heartbeat age, CLI/docs | χ² balance across nodes; `docs/CLUSTERING.md` §9 records measured numbers; OPS/USAGE/README/DESIGN §7 row flipped on evidence | ⏳ (/varz `route_table` + `routes_up` already shipped in P1 — every later phase needs the mesh visible from outside) |
 
 Each phase ships with its tests and lands only with the full suite green (M6 doctrine: converge don't
 snapshot, gate registration by count, name every budget — see §24).

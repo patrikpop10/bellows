@@ -36,6 +36,26 @@ public sealed record ServerConfig
     public Caps Caps { get; init; } = Caps.None;
     /// <summary>Ops HTTP port (/varz + /healthz, DESIGN §1 M5): -1 = disabled, 0 = ephemeral.</summary>
     public int OpsPort { get; init; } = -1;
+
+    // ---- M9 route mesh ----------------------------------------------------------------------------
+
+    /// <summary>Peers to DIAL as routes, "host:port" (DESIGN §7: static mesh, no discovery). A node
+    /// only needs its own list; the link owner is decided by serverId, not by who listed whom, so
+    /// listing each other on both sides is the normal configuration and does not create a duplicate
+    /// link (Route.AdoptOwnership).</summary>
+    public IReadOnlyList<string> Routes { get; init; } = [];
+    /// <summary>Route listener port: -1 = derive <c>Port + 1</c> when <see cref="Routes"/> is set
+    /// (no magic 6222), 0 = ephemeral (tests), ≥1 = explicit. Any value ≥ 0 always listens, which is
+    /// how a node that is only dialed (never dials) joins a mesh.</summary>
+    public int RoutePort { get; init; } = -1;
+    /// <summary>The mesh credential (CLUSTERING D3, the user's decision): presented in START and
+    /// required of incoming routes. Unset means NO routes — an unauthenticated route lane would hand
+    /// a stranger the whole subject universe, so absence is a refusal rather than an open door.</summary>
+    public string? RouteToken { get; init; }
+    /// <summary>Route redial backoff floor / cap (the M5 client shape, lifted: ×2 per attempt,
+    /// capped). Small floor so a mesh converges in milliseconds when nodes start together.</summary>
+    public int RouteBackoffMs { get; init; } = 50;
+    public int RouteMaxBackoffMs { get; init; } = 2_000;
     /// <summary>B15 hot-path latency histogram (EnqueueRemote fan-out cost). Costs ~2 clock
     /// reads + 2 interlocked adds per delivery; disable only to measure its own overhead.</summary>
     public bool RecordLatency { get; init; } = true;
@@ -56,9 +76,24 @@ public sealed class Server : IAsyncDisposable
     private Socket? _listener;
     private Task? _acceptLoop;
 
+    // M9 route mesh: live links (dialed + accepted) and the loops that keep them up.
+    private readonly List<Route> _routes = [];
+    private readonly Lock _routesLock = new();
+    private Socket? _routeListener;
+    private Task? _routeAcceptLoop;
+    private readonly List<Task> _routeDialers = [];
+
     public ServerConfig Config { get; }
     public ServerStats Stats { get; } = new();
     public int LiveSubscriptions => Router?.ActiveSubscriptions ?? 0;
+
+    /// <summary>Bound route listener port, 0 when the mesh lane is off (P1; peers dial this).</summary>
+    public int RouteEndpoint { get; private set; }
+    /// <summary>Links that finished the handshake and were not superseded by the ownership rule.</summary>
+    public int RouteCount
+    {
+        get { lock (_routesLock) { int n = 0; foreach (var r in _routes) if (r.Established) n++; return n; } }
+    }
 
     /// <summary>Drain mode (M5): accepting no new connections, every conn gets CLOSE(Shutdown)
     /// after its delivery backlog; /healthz answers 503. Readers KEEP parsing until the conn
@@ -111,6 +146,9 @@ public sealed class Server : IAsyncDisposable
         Router = new Routing.Router(this);
         if (Config.OpsPort >= 0)
             _ops = new OpsServer(this, new IPEndPoint(IPAddress.Loopback, Config.OpsPort));
+        // Mesh lane first: it is engine-independent (BCL on both) and must be listening before a peer
+        // dial is likely to arrive, otherwise the first join attempt races our own startup.
+        StartRouting();
         if (Config.Engine == ServerEngine.EpollReactor)
         {
             if (!Anvil.Interop.Os.IsLinux)
@@ -137,6 +175,201 @@ public sealed class Server : IAsyncDisposable
             try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { return; }
             Router.SweepRetired();
         }
+    }
+
+    // ---- M9 route mesh supervisor -------------------------------------------------------------------
+
+    /// <summary>Starts the route listener and one redial loop per configured peer. Called from
+    /// StartAsync BEFORE the engine branch, because the mesh lane is BCL on BOTH engines: routes are
+    /// few, long-lived and server-owned, while the engine decision (B16) is about client fan-out.
+    /// A route is an IDeliveryTarget, so a reactor server fans out into these lanes unchanged.</summary>
+    private void StartRouting()
+    {
+        int? port = Config.RoutePort switch
+        {
+            >= 0 => Config.RoutePort,
+            _ => Config.Routes.Count > 0 ? Config.Port + 1 : null,
+        };
+        if (port is null)
+            return;
+        if (string.IsNullOrEmpty(Config.RouteToken))
+        {
+            // Loud refusal, not a silent open lane: dialing or listening without a credential means
+            // any TCP peer could join the mesh and learn every subject in it (CLUSTERING D3).
+            throw new InvalidOperationException(
+                "routing needs a route credential: set RouteToken (--route-token / BELLOWS_ROUTE_TOKEN)");
+        }
+        _routeListener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        _routeListener.Bind(new IPEndPoint(IPAddress.Any, port.Value));
+        _routeListener.Listen(64); // mesh-sized: one slot per peer, backlog is never deep
+        RouteEndpoint = ((IPEndPoint)_routeListener.LocalEndPoint!).Port;
+        _routeAcceptLoop = RouteAcceptLoopAsync(_cts.Token);
+        foreach (string peer in Config.Routes)
+            _routeDialers.Add(DialLoopAsync(peer, _cts.Token));
+    }
+
+    private async Task RouteAcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            Socket sock;
+            try { sock = await _routeListener!.AcceptAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+            catch (SocketException) { break; }
+            sock.NoDelay = true;
+            var route = new Route(this, new SocketTransport(sock), outgoing: false);
+            AddRoute(route);
+            _ = RouteTaskAsync(route);
+        }
+    }
+
+    /// <summary>Dial-and-keep loop, same shape as the M5 client reconnect machine it was lifted from
+    /// (docs/CLUSTERING.md §2): exponential backoff capped at RouteMaxBackoffMs, and — the part the
+    /// client has no equivalent of — a link that was SUPERSEDED by the ownership rule waits the full
+    /// cap, because this side must not win a link the peer owns; it only takes over if the peer dies.</summary>
+    private async Task DialLoopAsync(string peer, CancellationToken ct)
+    {
+        var backoff = TimeSpan.FromMilliseconds(Config.RouteBackoffMs);
+        while (!ct.IsCancellationRequested)
+        {
+            Route? route = null;
+            try
+            {
+                string[] parts = peer.Split(':', 2);
+                string host = parts.Length > 1 ? parts[0] : peer;
+                int port = parts.Length > 1 ? int.Parse(parts[1]) : Config.Port + 1;
+                var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    connectCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(200, Config.AuthTimeoutMs)));
+                    await sock.ConnectAsync(host, port, connectCts.Token).ConfigureAwait(false);
+                }
+                route = new Route(this, new SocketTransport(sock), outgoing: true);
+                AddRoute(route);
+                string why = await RouteTaskAsync(route).ConfigureAwait(false);
+                // Superseded/refused links are not faults: they mean the other side owns the pair.
+                backoff = why.StartsWith("route superseded", StringComparison.Ordinal)
+                    ? TimeSpan.FromMilliseconds(Config.RouteMaxBackoffMs)
+                    : TimeSpan.FromMilliseconds(Config.RouteBackoffMs);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                route?.RequestClose("dial failed");
+                backoff = TimeSpan.FromTicks(Math.Min(backoff.Ticks * 2, Config.RouteMaxBackoffMs * TimeSpan.TicksPerMillisecond));
+            }
+            try { await Task.Delay(backoff, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    /// <summary>Runs one route session and retires it. Join-before-teardown is the memory-model §1
+    /// rule the client path uses: the writer lane must be gone before the delivery ring is disposed,
+    /// otherwise an in-flight EnqueueRemote can publish into a disposed ring.</summary>
+    private async Task<string> RouteTaskAsync(Route route)
+    {
+        string why = await route.RunAsync(_cts.Token).ConfigureAwait(false);
+        FinishRoute(route);
+        return why;
+    }
+
+    private void AddRoute(Route route)
+    {
+        lock (_routesLock)
+            _routes.Add(route);
+    }
+
+    private void FinishRoute(Route route)
+    {
+        lock (_routesLock)
+            _routes.Remove(route);
+        // Interest rows this peer announced retire with the link; the sweeper settles the ring
+        // (RetireDelivery waits the mini-epoch gate out) exactly as it does for client conns.
+        Router.RemoveConn(route);
+        // NB: deliberately NOT Stats.ActiveConnections — that counter is the client lane's, /varz
+        // publishes it as `active_connections`, and StopAsync waits on it to drain client backlogs.
+        // Counting mesh links there made every shutdown burn the full 5 s client deadline waiting on
+        // a peer that has nothing to drain, and reported routes as clients. Mesh size is RouteCount.
+    }
+
+    /// <summary>Hook for P2 (interest propagation): called on the route's reader task the moment a
+    /// session is negotiated and not superseded. P1 only records the join.</summary>
+    internal void RouteEstablished(Route route) => _ = route;
+
+    /// <summary>Mesh introspection (also the P1 test handle): one line per link.</summary>
+    public string RoutesDump()
+    {
+        Route[] routes;
+        lock (_routesLock)
+            routes = [.. _routes];
+        return string.Join('\n', routes.Select(r => "  " + r.DebugState()));
+    }
+
+    /// <summary>M9 ops surface: the route table as JSON, hand-rolled like the rest of /varz (no
+    /// reflection, B10 trim discipline). Includes links that never completed the handshake — "why is
+    /// my mesh missing a peer" is exactly the question that needs to see a peer stuck in the handshake
+    /// or a superseded dial, and a table of only healthy links would answer it wrongly.</summary>
+    internal string RouteTableJson()
+    {
+        Route[] routes;
+        lock (_routesLock)
+            routes = [.. _routes];
+        long now = Environment.TickCount64;
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append('[');
+        for (int i = 0; i < routes.Length; i++)
+        {
+            Route r = routes[i];
+            bool up = r.Established;
+            sb.Append("{\"id\":\"").Append(Esc(r.PeerId ?? "-")).Append('"')
+              .Append(",\"dir\":\"").Append(r.Outgoing ? "out" : "in").Append('"')
+              .Append(",\"up\":").Append(up ? "true" : "false")
+              .Append(",\"up_ms\":").Append(up ? (now - r.SinceMs).ToString() : "0")
+              .Append(",\"heartbeat_age_ms\":").Append(up ? (now - r.LastPongMs).ToString() : "-1")
+              .Append(",\"interest\":").Append(r.InterestRows.ToString())
+              .Append(",\"peer_aliases\":").Append(r.PeerAliasRows.ToString())
+              .Append('}');
+            if (i + 1 < routes.Length)
+                sb.Append(',');
+        }
+        sb.Append(']');
+        return sb.ToString();
+
+        static string Esc(string v) => v.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
+
+    /// <summary>Tear the mesh lane: stop accepting, CLOSE every link, join the supervisor loops with a
+    /// bounded wait. Idempotent — StopAsync can be reached from DisposeAsync after DrainAsync.</summary>
+    private async Task StopRoutingAsync()
+    {
+        if (_routeListener is null && _routeAcceptLoop is null && _routeDialers.Count == 0)
+            return;
+        _cts.Cancel();
+        _routeListener?.Close();   // Close (not Dispose): unblocks the pending accept without racing it
+        _routeListener = null;
+
+        Route[] routes;
+        lock (_routesLock)
+            routes = [.. _routes];
+        foreach (Route r in routes)
+            r.RequestClose("server shutting down");
+
+        var tasks = new List<Task>(_routeDialers.Count + 1);
+        if (_routeAcceptLoop is not null) tasks.Add(_routeAcceptLoop);
+        tasks.AddRange(_routeDialers);
+        _routeDialers.Clear();
+        try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+        catch (TimeoutException)
+        {
+            // A supervisor loop that will not join is a bug worth seeing, but never one that hangs a
+            // shutdown (the drain-rc=0 gate is the contract here, not a parked dialer).
+            Console.Error.WriteLine("bellows: route supervisor loops did not join within 3 s");
+        }
+        catch (Exception) { }
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
@@ -182,6 +415,7 @@ public sealed class Server : IAsyncDisposable
             await _ops.DisposeAsync().ConfigureAwait(false);
             _ops = null;
         }
+        await StopRoutingAsync().ConfigureAwait(false);
         if (_reactor is not null)
         {
             _reactor.Stop();

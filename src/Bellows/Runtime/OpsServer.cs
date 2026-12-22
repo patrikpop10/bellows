@@ -146,6 +146,10 @@ internal sealed class OpsServer : IAsyncDisposable
         Jv("control_drops", Volatile.Read(ref s.ControlFrameDrops).ToString());
         Jv("ops_requests", Volatile.Read(ref _requests).ToString());
         Jv("draining", _server.DrainRequested ? "true" : "false");
+        // M9 mesh lane: count + the table itself (per-peer direction, uptime, heartbeat age).
+        Jv("route_port", _server.RouteEndpoint.ToString());
+        Jv("routes_up", _server.RouteCount.ToString());
+        sb.Append("\"route_table\":").Append(_server.RouteTableJson()).Append(',');
         Jv("pool_outstanding", _server.Pool.Outstanding.ToString());
         Jv("pool_chunk_bytes", _server.Pool.ChunkBytes.ToString());
         Jv("native_live_blocks", NativeBlock.LiveBlocks.ToString());

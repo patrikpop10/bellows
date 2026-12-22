@@ -16,11 +16,19 @@ internal sealed class Subscription
     public readonly string SubjectKey;
     public readonly ulong QueueId;       // 0 = unqueued
     public readonly QueueGroup? Group;
+    /// <summary>M9: this row's target is a mesh route, not a local client. Two consequences, both
+    /// structural: the encoded frame is a PUB (a peer is not a subscriber with an sid — it is another
+    /// routing domain), and a message that ARRIVED from a route must not traverse route rows again,
+    /// which is what makes the mesh loop-free without a per-message origin tag (§11 correction: the
+    /// "reserved MessageRef.origin slot" was never materialized — the MsgBuf header's 16 bytes are all
+    /// spent on capacity/refs/len/class, and carrying origin there would tax the hot path for a check
+    /// this flag makes unnecessary). A bool field, not `is Route`, to keep the fan-out loop type-free.</summary>
+    public readonly bool IsRoute;
     public int Tail;                     // -1 = unbounded; else remaining deliveries
     public int Active = 1;
 
     public Subscription(IDeliveryTarget target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
-        ulong queueId, QueueGroup? group, uint maxMsgs)
+        ulong queueId, QueueGroup? group, uint maxMsgs, bool isRoute = false)
     {
         Target = target;
         Sid = sid;
@@ -29,6 +37,7 @@ internal sealed class Subscription
         SubjectKey = subjectKey;
         QueueId = queueId;
         Group = group;
+        IsRoute = isRoute;
         Tail = maxMsgs == 0 ? -1 : (int)Math.Min(maxMsgs, int.MaxValue - 1);
     }
 }
@@ -139,11 +148,14 @@ internal sealed class Router
     // ---- writer side -----------------------------------------------------------------------------
 
     public bool Subscribe(IDeliveryTarget target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
-        ulong queueId, byte[]? queueBytes, uint maxMsgs)
+        ulong queueId, byte[]? queueBytes, uint maxMsgs, bool isRoute = false)
     {
         lock (_write)
         {
-            // spec §6: sid unique per connection while active — replace-at-register keeps semantics
+            // spec §6: sid unique per connection while active — replace-at-register keeps semantics.
+            // For routes the sid is a per-(subject,queue) slot allocated by Route, so a re-announce
+            // replaces its own row instead of adding a second delivery leg to the same peer (which
+            // would duplicate every message the mesh forwards).
             RemoveCoreLocked(target, sid);
 
             QueueGroup? group = null;
@@ -155,7 +167,7 @@ internal sealed class Router
                     _groups[(subjectKey, queueId)] = group;
                 }
             }
-            _subs.Add(new Subscription(target, sid, subjectId, tokens, subjectKey, queueId, group, maxMsgs));
+            _subs.Add(new Subscription(target, sid, subjectId, tokens, subjectKey, queueId, group, maxMsgs, isRoute));
             PublishLocked();
             return true;
         }
@@ -406,52 +418,55 @@ internal sealed class Router
     /// DELIVER encoding, per-target ring handoff. Publisher thread pays: one map probe, one encode
     /// and one enqueue per matching subscription — the M3 fan-out budget.</summary>
     public void Publish(ulong subjectId, long[] tokens, ReadOnlySpan<byte> subjectBytes,
-        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload)
+        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, bool forwardRoutes = true)
     {
         RoutingSnapshot snap = Volatile.Read(ref _snap);
         if (snap.Exact.TryGetValue(subjectId, out int blockIdx))
-            DeliverBlock(snap.Blocks[blockIdx], subjectBytes, replyBytes, payload);
+            DeliverBlock(snap.Blocks[blockIdx], subjectBytes, replyBytes, payload, forwardRoutes);
 
         if (snap.WildRoot is not null && tokens.Length > 0)
-            MatchNode(snap.WildRoot, tokens, 0, subjectBytes, replyBytes, payload);
+            MatchNode(snap.WildRoot, tokens, 0, subjectBytes, replyBytes, payload, forwardRoutes);
     }
 
     private void MatchNode(WNode node, long[] tokens, int i,
-        ReadOnlySpan<byte> subjectBytes, ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload)
+        ReadOnlySpan<byte> subjectBytes, ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload,
+        bool forwardRoutes)
     {
         int m = tokens.Length;
         if (node.Gt is not null && i < m)
-            DeliverBlock(node.Gt.Block, subjectBytes, replyBytes, payload); // '>' eats ≥1 remaining tokens
+            DeliverBlock(node.Gt.Block, subjectBytes, replyBytes, payload, forwardRoutes); // '>' eats ≥1 remaining tokens
         if (i == m)
         {
-            DeliverBlock(node.Block, subjectBytes, replyBytes, payload);
+            DeliverBlock(node.Block, subjectBytes, replyBytes, payload, forwardRoutes);
             return;
         }
         if (node.Star is not null)
-            MatchNode(node.Star, tokens, i + 1, subjectBytes, replyBytes, payload);
+            MatchNode(node.Star, tokens, i + 1, subjectBytes, replyBytes, payload, forwardRoutes);
         int idx = Array.IndexOf(node.Keys, tokens[i]);
         if (idx >= 0)
-            MatchNode(node.Kids[idx], tokens, i + 1, subjectBytes, replyBytes, payload);
+            MatchNode(node.Kids[idx], tokens, i + 1, subjectBytes, replyBytes, payload, forwardRoutes);
     }
 
     private void DeliverBlock(in SubjectBlock block, ReadOnlySpan<byte> subjectBytes,
-        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload)
+        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, bool forwardRoutes)
     {
         foreach (var s in block.Plain)
-            Deliver(s, subjectBytes, replyBytes, payload);
+            Deliver(s, subjectBytes, replyBytes, payload, forwardRoutes);
         foreach (var g in block.Groups)
         {
             var member = g.Pick();
             if (member is not null)
-                Deliver(member, subjectBytes, replyBytes, payload);
+                Deliver(member, subjectBytes, replyBytes, payload, forwardRoutes);
         }
     }
 
     private void Deliver(Subscription s, ReadOnlySpan<byte> subjectBytes,
-        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload)
+        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, bool forwardRoutes)
     {
         if (Volatile.Read(ref s.Active) == 0)
             return;
+        if (s.IsRoute && !forwardRoutes)
+            return; // M9 loop filter: traffic that arrived from the mesh is never re-forwarded
         if (s.Tail >= 0)
         {
             int remaining = Interlocked.Decrement(ref s.Tail);
@@ -464,7 +479,10 @@ internal sealed class Router
             }
         }
 
-        int frameSize = Bwp.FrameHeaderSize + DeliverFixed.WireSize
+        // M9: a peer is a routing domain, not a subscriber — the mesh carries PUBs (there is no sid
+        // to address). Header width differs by exactly one u32, so the size math branches too.
+        int fixedBytes = s.IsRoute ? PubFixed.WireSize : DeliverFixed.WireSize;
+        int frameSize = Bwp.FrameHeaderSize + fixedBytes
                         + 2 + subjectBytes.Length
                         + (replyBytes.IsEmpty ? 0 : 2 + replyBytes.Length)
                         + payload.Length;
@@ -473,10 +491,12 @@ internal sealed class Router
         {
             buf = _server.Pool.Acquire(frameSize);
             var w = new BinWriter(MsgBuf.AsSpan(buf, frameSize));
-            Frames.WriteDeliver(ref w, s.Sid,
-                SubjectRef.OfInline(subjectBytes),
-                replyBytes.IsEmpty ? SubjectRef.None : SubjectRef.OfInline(replyBytes),
-                payload);
+            SubjectRef subject = SubjectRef.OfInline(subjectBytes);
+            SubjectRef reply = replyBytes.IsEmpty ? SubjectRef.None : SubjectRef.OfInline(replyBytes);
+            if (s.IsRoute)
+                Frames.WritePub(ref w, subject, reply, payload);
+            else
+                Frames.WriteDeliver(ref w, s.Sid, subject, reply, payload);
             MsgBuf.SetLength(buf, (int)w.Position);
         }
         catch (Exception)
