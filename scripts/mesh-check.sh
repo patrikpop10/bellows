@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# M9 P1 verification: three REAL `bell serve` processes forming a full route mesh, judged from /varz
+#!/usr/bin/env bash
+# M9 mesh verification: three REAL `bell serve` processes forming a full route mesh, judged from /varz
 # exactly as an operator would — not through test internals. Isolated TMPDIR per node because `bell
 # serve` takes a machine-wide lock by design (OPS: one server per machine).
 set -u
@@ -41,16 +42,19 @@ echo "routes_up: n1=${a:-?} n2=${b:-?} n3=${c:-?}  (gate: 2 per node = one link 
 echo "n1 route_table: $(curl -s --max-time 2 http://127.0.0.1:14600/varz | grep -oE '"route_table":\[[^]]*\]\]?' | head -c 400)"
 echo "client lane on a mesh node:"
 TMPDIR="$RUN/n1" dotnet "$DLL" ping --url 127.0.0.1:14500 || { echo "ping n1 failed"; fail=1; }
-# Cross-node DELIVERY is a P3 gate, not a P1 one — at this phase interest is recorded but no RSUB has
-# ever been sent, so the expectation here is "no crash, no delivery yet". Bounded so a future phase
-# that DOES deliver cannot hang this check, and inverted in scripts/mesh-check.sh at P3.
-TMPDIR="$RUN/n1" dotnet "$DLL" sub mesh.hello --url 127.0.0.1:14510 --count 1 >"$RUN/sub-n2.log" 2>&1 &
+# P3 gate, from real processes: a subscriber on n2 must see publishes made to n1. The sub is started
+# on n2's OWN client port (interest originates there), the publish goes to n1.
+TMPDIR="$RUN/n1" dotnet "$DLL" sub mesh.hello --url 127.0.0.1:14510 --count 2 >"$RUN/sub-n2.log" 2>&1 &
 subpid=$!
 sleep 1
-TMPDIR="$RUN/n1" dotnet "$DLL" pub mesh.hello "cross-node-pending-P3" --url 127.0.0.1:14500 || fail=1
-timeout 4 tail -f "$RUN/sub-n2.log" >/dev/null 2>&1
-echo "subscriber on n2 saw: [$(head -c 120 "$RUN/sub-n2.log")]  (expected empty until P3)"
+TMPDIR="$RUN/n1" dotnet "$DLL" pub mesh.hello "cross-node-1" --url 127.0.0.1:14500 >/dev/null || fail=1
+sleep 1
+TMPDIR="$RUN/n1" dotnet "$DLL" pub mesh.hello "cross-node-2" --url 127.0.0.1:14500 >/dev/null || fail=1
+for _ in $(seq 30); do grep -q "cross-node-2" "$RUN/sub-n2.log" && break; sleep 0.3; done
 kill "$subpid" 2>/dev/null
+echo "subscriber on n2 received:"; sed 's/^/  /' "$RUN/sub-n2.log"
+n=$(grep -c "^\[mesh.hello\]" "$RUN/sub-n2.log")
+if [[ $n == 2 ]]; then echo "cross-node delivery: 2/2 exactly ✓"; else echo "cross-node delivery BROKEN: got $n of 2"; fail=1; fi
 
 for spec in "${nodes[@]}"; do
   n=${spec%%:*}; p=${spec##*:}
@@ -68,5 +72,5 @@ for spec in "${nodes[@]}"; do
 done
 sleep 1
 echo "--- serve logs (last lines) ---"; for spec in "${nodes[@]}"; do echo " ${spec%%:*}: $(tail -1 "$RUN/${spec%%:*}.log")"; done
-echo "P1 mesh check: fail=$fail"
+echo "mesh check: fail=$fail"
 exit $fail

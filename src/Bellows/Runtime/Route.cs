@@ -47,10 +47,9 @@ internal sealed class Route : IDeliveryTarget
     private readonly bool _outgoing;
     private static int _routeSeq;
     private readonly byte[] _readBuf = new byte[16 * 1024];
-    private byte[] _ctrlBuf = new byte[2 * 1024];
     private byte[] _partial = [];
     private TaskCompletionSource? _wake;
-    private int _ctrlLen;
+    private int _closeSent;
     private int _phase = AwaitHello;
     private int _closed;
     private int _ringDead;
@@ -85,6 +84,10 @@ internal sealed class Route : IDeliveryTarget
     /// <summary>Which side of the pair we dialed. Feeds the ownership rule's symmetry check and the
     /// ops dump — an auto-property here silently mislabels every link (caught by ClusterTests).</summary>
     public bool Outgoing => _outgoing;
+    /// <summary>Bit index in the per-publish mesh mask (Router.Publish), assigned by Server when the
+    /// link is registered and released after its rows leave the snapshot. -1 = no slot (mesh > 64
+    /// links) → this peer's legs are never deduped, which duplicates bytes rather than losing them.</summary>
+    internal int MeshSlot { get; set; } = -1;
     /// <summary>Handshake completed and the link was not superseded by the other side's dial.</summary>
     public bool Established => _welcomed && Volatile.Read(ref _closed) == 0;
     /// <summary>TickCount of the last PONG — /varz heartbeat age (P4 turns staleness into a tear).</summary>
@@ -137,8 +140,7 @@ internal sealed class Route : IDeliveryTarget
             if (!_outgoing)
             {
                 // Listener speaks first (§4: HELLO before reading anything).
-                BuildHello();
-                await SendBytesAsync(_ctrlBuf, 0, _ctrlLen, ct).ConfigureAwait(false);
+                BuildHello();   // the ring carries it; the writer lane is already running
                 _phase = AwaitStart;
             }
             why = await ReadLoopAsync(ct).ConfigureAwait(false);
@@ -152,6 +154,7 @@ internal sealed class Route : IDeliveryTarget
             why = $"{e.Reason}: {e.Message}";
             BuildClose(e.Reason, e.Message);
         }
+
         catch (SocketException)
         {
             why = "socket closed";
@@ -167,6 +170,11 @@ internal sealed class Route : IDeliveryTarget
             _stopped.TrySetResult();
             await writer.ConfigureAwait(false);
             try { await _io.DisposeAsync().ConfigureAwait(false); } catch { }
+            // Join-before-native-teardown (memory-model §1): the writer has exited, so nothing can
+            // touch the read ring or the send gate afterwards. Skipping this leaks a ByteRing native
+            // block per route — visible immediately at P4's 100× flap gate.
+            _rx.Dispose();
+            _sendLock.Dispose();
         }
         return why;
     }
@@ -279,7 +287,7 @@ internal sealed class Route : IDeliveryTarget
         }
         _pendingMesh.Clear();
         if (rows.Count > 0 || retracted.Count > 0)
-            _server.Router.ApplyMeshRows(this, rows, retracted);
+            _server.Router.ApplyMeshRows(this, MeshSlot, rows, retracted);
     }
 
     private static CloseReason MapFrameError(FrameError e) => e switch
@@ -446,17 +454,31 @@ internal sealed class Route : IDeliveryTarget
                     BuildClose(CloseReason.PayloadTooBig, "forwarded payload over max");
                     return false;
                 }
-                // P3: deliver to LOCAL subscribers only (Router.Publish(..., forwardRoutes: false)).
-                // Validated now so a bad inline ref cannot be mistaken for a delivered message later.
-                Resolve(pub.SubjMode, pub.SubjAlias, pub.SubjInline, "PUB subject");
+                PeerAlias subject = Resolve(pub.SubjMode, pub.SubjAlias, pub.SubjInline, "PUB subject");
+                byte[]? reply = pub.ReplyMode switch
+                {
+                    RefMode.None => null,
+                    RefMode.Inline => pub.ReplyInline.ToArray(),
+                    _ => Resolve(pub.ReplyMode, pub.ReplyAlias, default, "PUB reply").Bytes,
+                };
+                // M9 loop filter in force: forwardRoutes=false means this message is delivered to this
+                // node's LOCAL subscribers and is never sent back out the mesh (§5). With full-mesh
+                // interest every node already knows every peer's subscriptions, so one hop suffices and
+                // re-forwarding would be the duplicate-delivery bug, not a convenience.
+                _server.Router.Publish(subject.Id, subject.Tokens, subject.Bytes,
+                    reply is null ? default : reply, pub.Payload, forwardRoutes: false);
                 return true;
             }
 
             case FrameKind.Ping:
             {
                 ulong op = Frames.ReadPing(f.Body);
-                BuildPingPong(FrameKind.Pong, op);
-                _ = SendCtrlAsync();
+                // Through the RING, never a shared staging buffer: a PONG raced a router-thread CLOSE
+                // over _ctrlBuf, so each fire-and-forget sender could transmit the other's bytes —
+                // torn or duplicated frames and a peer that tears with no exception anywhere. One lane
+                // gives one order: control and data can no longer interleave.
+                EnqueueCtrl(Bwp.FrameHeaderSize + PingFixed.WireSize,
+                    (ref BinWriter w) => Frames.WritePingPong(ref w, FrameKind.Pong, op));
                 return true;
             }
 
@@ -553,63 +575,53 @@ internal sealed class Route : IDeliveryTarget
     {
         byte[] id = Encoding.UTF8.GetBytes(cfg.ServerId);
         byte[] token = Encoding.UTF8.GetBytes(cfg.RouteToken ?? "");
-        EnsureCtrl(Bwp.FrameHeaderSize + StartFixed.WireSize + 4 * 2 + id.Length + token.Length);
-        var w = new BinWriter(_ctrlBuf);
         // Routes name themselves with the serverId in the clientId slot: it is the identity the
         // ownership rule needs, and it keeps START's layout untouched (§3).
-        Frames.WriteStart(ref w, Caps.Route, id, token, [], []);
-        _ctrlLen = (int)w.Position;
-        _ = SendCtrlAsync();
+        EnqueueCtrl(Bwp.FrameHeaderSize + StartFixed.WireSize + 4 * 2 + id.Length + token.Length,
+            (ref BinWriter w) => Frames.WriteStart(ref w, Caps.Route, id, token, [], []));
     }
 
     private void SendWelcome(ServerConfig cfg)
     {
         byte[] id = Encoding.UTF8.GetBytes(cfg.ServerId);
-        EnsureCtrl(Bwp.FrameHeaderSize + WelcomeFixed.WireSize + 2 + id.Length);
-        var w = new BinWriter(_ctrlBuf);
-        Frames.WriteWelcome(ref w, Caps.Route, cfg.AliasMax, (ulong)Interlocked.Increment(ref _routeSeq),
-            (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), id);
-        _ctrlLen = (int)w.Position;
-        _ = SendCtrlAsync();
+        EnqueueCtrl(Bwp.FrameHeaderSize + WelcomeFixed.WireSize + 2 + id.Length,
+            (ref BinWriter w) => Frames.WriteWelcome(ref w, Caps.Route, cfg.AliasMax,
+                (ulong)Interlocked.Increment(ref _routeSeq),
+                (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), id));
     }
 
     private void BuildHello()
     {
         var cfg = _server.Config;
         byte[] id = Encoding.UTF8.GetBytes(cfg.ServerId);
-        EnsureCtrl(Bwp.FrameHeaderSize + HelloFixed.WireSize + 2 + id.Length);
-        var w = new BinWriter(_ctrlBuf);
-        Frames.WriteHello(ref w, cfg.PingMax, cfg.Caps | Caps.Route, (uint)cfg.MaxPayload,
-            cfg.PingIntervalMs, (ushort)cfg.AuthTimeoutMs, id);
-        _ctrlLen = (int)w.Position;
+        EnqueueCtrl(Bwp.FrameHeaderSize + HelloFixed.WireSize + 2 + id.Length,
+            (ref BinWriter w) => Frames.WriteHello(ref w, cfg.PingMax, cfg.Caps | Caps.Route,
+                (uint)cfg.MaxPayload, cfg.PingIntervalMs, (ushort)cfg.AuthTimeoutMs, id));
     }
 
-    private void BuildPingPong(FrameKind kind, ulong opaque)
+    /// <summary>Force the transport down so a blocked receive/send completes at once. Shutdown needs
+    /// this: StopAsync disposes the shared MsgBuf pool, and a route still parked on a socket would
+    /// otherwise release handles into freed chunks (an AccessViolation in MsgBufPool.Release — the
+    /// shutdown race this exists to close).</summary>
+    internal void Abort()
     {
-        EnsureCtrl(Bwp.FrameHeaderSize + PingFixed.WireSize);
-        var w = new BinWriter(_ctrlBuf);
-        Frames.WritePingPong(ref w, kind, opaque);
-        _ctrlLen = (int)w.Position;
-    }
-
-    private void BuildClose(CloseReason reason, string message)
-    {
-        if (_ctrlLen != 0 && Volatile.Read(ref _closed) != 0)
-            return; // one CLOSE per session
-        byte[] m = Encoding.UTF8.GetBytes(message);
-        EnsureCtrl(Bwp.FrameHeaderSize + CloseFixed.WireSize + 2 + m.Length);
-        var w = new BinWriter(_ctrlBuf);
-        Frames.WriteClose(ref w, reason, m);
-        _ctrlLen = (int)w.Position;
-        _ = SendCtrlAsync();
         Volatile.Write(ref _closed, 1);
         _stopped.TrySetResult();
+        try { _io.Abort(); } catch { }
     }
 
-    private void EnsureCtrl(int size)
+    /// <summary>Exact one CLOSE per session, staged like every other frame. EnqueueRemote can reach
+    /// this from a publisher thread while the reader is mid-frame, so it must not touch shared scratch;
+    /// if the lane is already dead the frame is dropped and the peer sees FIN, which is honest.</summary>
+    private void BuildClose(CloseReason reason, string message)
     {
-        if (_ctrlBuf.Length < size)
-            Array.Resize(ref _ctrlBuf, size);
+        if (Interlocked.Exchange(ref _closeSent, 1) != 0)
+            return;
+        byte[] m = Encoding.UTF8.GetBytes(message);
+        EnqueueCtrl(Bwp.FrameHeaderSize + CloseFixed.WireSize + 2 + m.Length,
+            (ref BinWriter w) => Frames.WriteClose(ref w, reason, m));
+        Volatile.Write(ref _closed, 1);
+        _stopped.TrySetResult();
     }
 
     // ---- ring staging (Conn.cs discipline) ---------------------------------------------------------
@@ -736,7 +748,12 @@ internal sealed class Route : IDeliveryTarget
         }
         catch (Exception)
         {
-            // writer fault: the finally below releases what is still queued
+#if BELL_TRACE_ROUTE
+            // Trace build only (-p:DefineConstants=BELL_TRACE_ROUTE): a swallowed writer fault was the
+            // hardest part of the shutdown-race hunt, and the release build must stay silent.
+            Console.Error.WriteLine("[route-writer-fault] (trace build prints the type/message)");
+#endif
+            // writer fault: the tail below releases what is still queued
         }
         while (Dequeue(out long leftover))
             _pool.Release(leftover);
@@ -849,22 +866,6 @@ internal sealed class Route : IDeliveryTarget
         }
     }
 
-    /// <summary>Send the staged control buffer. Fire-and-forget by design: control frames are emitted
-    /// from the reader task, and awaiting a stalled peer there would wedge the session's own reads —
-    /// the send lock serializes them against the writer lane, and a dead socket closes the route.</summary>
-    private async Task SendCtrlAsync()
-    {
-        try
-        {
-            await SendBytesAsync(_ctrlBuf, 0, _ctrlLen).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            Volatile.Write(ref _closed, 1);
-            _stopped.TrySetResult();
-        }
-    }
-
     /// <summary>Peer-registered subject (its alias space, §5: per-connection, per-direction).</summary>
     private struct PeerAlias
     {
@@ -969,6 +970,9 @@ internal sealed class Route : IDeliveryTarget
         }
         catch (Exception)
         {
+#if BELL_TRACE_ROUTE
+            Console.Error.WriteLine("[enqueue-ctrl-fault]");
+#endif
             _pool.Release(buf);
         }
     }

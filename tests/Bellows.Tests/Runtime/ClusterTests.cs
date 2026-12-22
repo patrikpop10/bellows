@@ -365,7 +365,239 @@ public class ClusterTests
         await b.DisposeAsync();
     }
 
+    // ---- M9 P3: forwarding, conservation, loop-freedom ------------------------------------------------
+
+    [Fact]
+    public async Task Publish_on_one_node_reaches_a_peer_subscriber()
+    {
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        await using var sub = await Connect(b);
+        await using var pub = await Connect(a);
+        int got = 0;
+        sub.Subscribe("mesh.flow", _ => Interlocked.Increment(ref got));
+        Assert.True(await WaitUntil(() => a.HasMatchingSubscriptions("mesh.flow"),
+            "interest never crossed the mesh", 3_000));
+
+        for (int i = 0; i < 25; i++)
+            pub.Publish("mesh.flow", "m"u8);
+        // Converge, then assert an EXACT count: >= N would hide duplicates, and the whole M9 promise is
+        // one copy per publish.
+        Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 25, $"peer received {got}/25", 5_000));
+        await Task.Delay(400);                                  // margin for a duplicate to show up
+        Assert.Equal(25, Volatile.Read(ref got));
+
+        await pub.DisposeAsync();
+        await sub.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Three_node_mesh_delivers_exactly_once_per_subscriber()
+    {
+        // The conservation gate, in the shape that actually catches duplication: every node subscribes,
+        // one node publishes, and EACH node's subscriber must count exactly the published number.
+        // Re-forwarding (the failure mode of a mesh without a loop filter) shows as 2×/3× here.
+        // ids decide who dials whom, so the mesh must be BUILT in that order: the lower id owns the
+        // pair, and ephemeral route ports mean each dialer needs its peers listening first.
+        // "m3-1" < "m3-2" < "m3-3" ⇒ 1 dials {2,3}, 2 dials {3}, 3 dials nobody: a full triangle.
+        var n3 = await SpawnAsync(ServerEngine.BclAsync, "m3-3", routes: null);
+        var n2 = await SpawnAsync(ServerEngine.BclAsync, "m3-2", [$"127.0.0.1:{n3.RouteEndpoint}"]);
+        var n1 = await SpawnAsync(ServerEngine.BclAsync, "m3-1",
+            [$"127.0.0.1:{n2.RouteEndpoint}", $"127.0.0.1:{n3.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => n1.RouteCount == 2 && n2.RouteCount == 2 && n3.RouteCount == 2,
+            $"3-node mesh incomplete: {n1.RouteCount}/{n2.RouteCount}/{n3.RouteCount}", 20_000));
+        const int msgs = 60;
+        int[] got = new int[3];
+        var subs = new List<BellowsClient>();
+        for (int i = 0; i < 3; i++)
+        {
+            Server node = i == 0 ? n1 : i == 1 ? n2 : n3;
+            int slot = i;
+            var c = await Connect(node);
+            c.Subscribe("mesh.cons", _ => Interlocked.Increment(ref got[slot]));
+            subs.Add(c);
+        }
+        Assert.True(await WaitUntil(() => n2.HasMatchingSubscriptions("mesh.cons")
+                && n3.HasMatchingSubscriptions("mesh.cons"),
+            "interest did not converge mesh-wide", 5_000));
+
+        await using var pub = await Connect(n1);   // publisher on n1: it has a LOCAL sub too
+        for (int i = 0; i < msgs; i++)
+            pub.Publish("mesh.cons", "c"u8);
+
+        Assert.True(await WaitUntil(() => Volatile.Read(ref got[1]) >= msgs && Volatile.Read(ref got[2]) >= msgs,
+            $"conservation short: {got[0]}/{got[1]}/{got[2]} of {msgs}", 8_000));
+        await Task.Delay(500);
+        Assert.Equal(msgs, Volatile.Read(ref got[0]));   // local leg
+        Assert.Equal(msgs, Volatile.Read(ref got[1]));   // one hop
+        Assert.Equal(msgs, Volatile.Read(ref got[2]));   // other hop — never re-forwarded
+
+        foreach (var c in subs)
+            await c.DisposeAsync();
+        await pub.DisposeAsync();
+        await n3.DisposeAsync(); await n2.DisposeAsync(); await n1.DisposeAsync();
+        Assert.Equal(0, n1.Pool.Outstanding);
+        Assert.Equal(0, n2.Pool.Outstanding);
+        Assert.Equal(0, n3.Pool.Outstanding);
+    }
+
+    [Fact]
+    public async Task Overlapping_remote_interest_forwards_one_copy()
+    {
+        // The per-publish mask's reason to exist: a peer that holds BOTH `ov.*` and `ov.a` has two
+        // matching rows on this node. Two rows must mean ONE forwarded PUB — without the mask the far
+        // side gets two copies and every subscriber there sees a duplicate.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        await using var sub = await Connect(b);
+        await using var pub = await Connect(a);
+        int exact = 0, wild = 0;
+        sub.Subscribe("ov.a", _ => Interlocked.Increment(ref exact));
+        sub.Subscribe("ov.*", _ => Interlocked.Increment(ref wild));
+        Assert.True(await WaitUntil(() => a.MeshInterestRows >= 2, "both rows never arrived", 4_000));
+
+        for (int i = 0; i < 20; i++)
+            pub.Publish("ov.a", "x"u8);
+        Assert.True(await WaitUntil(() => Volatile.Read(ref exact) >= 20 && Volatile.Read(ref wild) >= 20,
+            $"overlap short: exact={exact} wild={wild}", 6_000));
+        await Task.Delay(400);
+        Assert.Equal(20, Volatile.Read(ref exact));
+        Assert.Equal(20, Volatile.Read(ref wild));
+
+        await pub.DisposeAsync();
+        await sub.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A_message_that_arrived_from_the_mesh_is_not_re_forwarded()
+    {
+        // Loop-freedom proof with interest deliberately present on the middle node: C subscribes, so
+        // BOTH A and B hold interest rows; A publishes. A forwards to B and C (both asked). If B
+        // re-forwarded to C, C's count would be 2 per message. This is the A→B→A/C bounce the design
+        // forbids, tested structurally instead of by trusting a flag nobody wrote.
+        var c = await SpawnAsync(ServerEngine.BclAsync, "loop-c", routes: null);
+        var b = await SpawnAsync(ServerEngine.BclAsync, "loop-b", [$"127.0.0.1:{c.RouteEndpoint}"]);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "loop-a",
+            [$"127.0.0.1:{c.RouteEndpoint}", $"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 2 && b.RouteCount >= 1 && c.RouteCount >= 1,
+            "3-node ring did not form", 20_000));
+
+        await using var subC = await Connect(c);
+        int gotC = 0;
+        subC.Subscribe("loop.x", _ => Interlocked.Increment(ref gotC));
+        Assert.True(await WaitUntil(() => a.HasMatchingSubscriptions("loop.x") && b.HasMatchingSubscriptions("loop.x"),
+            "interest did not reach both intermediaries", 5_000));
+
+        await using var pubA = await Connect(a);
+        for (int i = 0; i < 30; i++)
+            pubA.Publish("loop.x", "one"u8);
+        Assert.True(await WaitUntil(() => Volatile.Read(ref gotC) >= 30, $"only {gotC}/30", 6_000));
+        await Task.Delay(600);   // room for a second hop to land
+        Assert.Equal(30, Volatile.Read(ref gotC));   // 60 would mean B re-forwarded
+
+        await pubA.DisposeAsync();
+        await subC.DisposeAsync();
+        await a.DisposeAsync(); await b.DisposeAsync(); await c.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Request_reply_works_across_the_mesh()
+    {
+        // Reply subjects are ordinary subscriptions, so an _INBOX on the publisher's node is announced
+        // outward like any other — the service side can live anywhere in the mesh with no special
+        // casing. Worth asserting explicitly: getting reply routing wrong is the classic cluster bug.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        await using var svc = await Connect(b);
+        svc.Subscribe("svc.echo", m => svc.Publish(m.ReplyTo ?? "", m.Payload));
+        await using var caller = await Connect(a);
+        Assert.True(await WaitUntil(() => a.HasMatchingSubscriptions("svc.echo"), "service not visible", 5_000));
+
+        var reply = await caller.RequestAsync("svc.echo", "cross-node"u8);
+        Assert.Equal("cross-node"u8, reply.Payload.ToArray());
+
+        await caller.DisposeAsync();
+        await svc.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Wildcard_delivers_across_the_mesh_not_just_announces()
+    {
+        // P2 proved the interest row arrives; this proves the token plan survived the round trip and
+        // that a forwarded publish matches a REMOTE wildcard — the case where an implementation that
+        // flattened announcements to exact subjects would pass P2 and fail here.
+        var b = await SpawnAsync(ServerEngine.BclAsync, "bellows-b", routes: null);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "bellows-a", [$"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 1 && b.RouteCount == 1, "mesh link", 15_000));
+
+        await using var sub = await Connect(b);
+        await using var pub = await Connect(a);
+        int hits = 0;
+        sub.Subscribe("flow.*", _ => Interlocked.Increment(ref hits));
+        Assert.True(await WaitUntil(() => a.HasMatchingSubscriptions("flow.any"),
+            "wildcard interest absent on the publisher node", 4_000));
+
+        pub.Publish("flow.a", "1"u8);
+        pub.Publish("flow.b", "2"u8);
+        pub.Publish("flowzzz", "3"u8);   // must NOT match flow.*
+        Assert.True(await WaitUntil(() => Volatile.Read(ref hits) >= 2, $"wildcard got {hits}/2", 5_000));
+        await Task.Delay(300);
+        Assert.Equal(2, Volatile.Read(ref hits));
+
+        await pub.DisposeAsync();
+        await sub.DisposeAsync();
+        await a.DisposeAsync();
+        await b.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A_forwarded_message_cannot_double_back_through_a_node_with_no_local_sub()
+    {
+        // The gate's "stale interest injected on purpose" case, in the form that is reachable without
+        // a test hook: B announces `dupe.x` (so both A and C hold a row for it) but has NO local
+        // subscriber of its own when A publishes. A must leg once to B and once to C; if B turned the
+        // incoming forward into another mesh publish, C would see 2 copies per message.
+        var c = await SpawnAsync(ServerEngine.BclAsync, "dupe-c", routes: null);
+        var b = await SpawnAsync(ServerEngine.BclAsync, "dupe-b", [$"127.0.0.1:{c.RouteEndpoint}"]);
+        var a = await SpawnAsync(ServerEngine.BclAsync, "dupe-a",
+            [$"127.0.0.1:{c.RouteEndpoint}", $"127.0.0.1:{b.RouteEndpoint}"]);
+        Assert.True(await WaitUntil(() => a.RouteCount == 2, "3-node mesh incomplete", 20_000));
+
+        await using var subC = await Connect(c);
+        int gotC = 0;
+        subC.Subscribe("dupe.x", _ => Interlocked.Increment(ref gotC));
+        Assert.True(await WaitUntil(() => a.HasMatchingSubscriptions("dupe.x") && b.HasMatchingSubscriptions("dupe.x"),
+            "interest did not reach both forwarders", 5_000));
+
+        await using var pubA = await Connect(a);
+        for (int i = 0; i < 25; i++)
+            pubA.Publish("dupe.x", "d"u8);
+        Assert.True(await WaitUntil(() => Volatile.Read(ref gotC) >= 25, $"only {gotC}/25", 6_000));
+        await Task.Delay(500);
+        Assert.Equal(25, Volatile.Read(ref gotC));   // 50 would mean B re-forwarded its incoming copy
+
+        await pubA.DisposeAsync();
+        await subC.DisposeAsync();
+        await a.DisposeAsync(); await b.DisposeAsync(); await c.DisposeAsync();
+    }
+
     // ---- helpers -----------------------------------------------------------------------------------
+
+    private static async Task<BellowsClient> Connect(Server s) =>
+        await BellowsClient.ConnectAsync(new IPEndPoint(IPAddress.Loopback, s.Port),
+            new ClientOptions { ConnectTimeout = TimeSpan.FromSeconds(10), RequestTimeout = TimeSpan.FromSeconds(10) });
 
     /// <summary>Node with an ephemeral client port AND an ephemeral route port; peers get wired by
     /// endpoint once the listening side is bound, which is why the dialer is started second.</summary>

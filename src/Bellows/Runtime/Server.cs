@@ -79,6 +79,8 @@ public sealed class Server : IAsyncDisposable
     // M9 route mesh: live links (dialed + accepted) and the loops that keep them up.
     private readonly List<Route> _routes = [];
     private readonly Lock _routesLock = new();
+    private readonly List<Task> _routeSessions = [];
+    private ulong _meshSlots;
     private Socket? _routeListener;
     private Task? _routeAcceptLoop;
     private readonly List<Task> _routeDialers = [];
@@ -236,7 +238,7 @@ public sealed class Server : IAsyncDisposable
             sock.NoDelay = true;
             var route = new Route(this, new SocketTransport(sock), outgoing: false);
             AddRoute(route);
-            _ = RouteTaskAsync(route);
+            StartRouteSession(route);
         }
     }
 
@@ -293,19 +295,60 @@ public sealed class Server : IAsyncDisposable
         return why;
     }
 
+    /// <summary>Every session task is TRACKED. The accept path used to fire-and-forget, which meant
+    /// StopAsync could reach Pool.Dispose() while an accepted route was still parked on its socket —
+    /// that task then released a handle whose chunk had just been freed, i.e. an AccessViolation in
+    /// MsgBufPool.Release that only showed up at process shutdown (and only sometimes).</summary>
+    private void StartRouteSession(Route route)
+    {
+        var t = RouteTaskAsync(route);
+        lock (_routesLock)
+            _routeSessions.Add(t);
+    }
+
     private void AddRoute(Route route)
     {
+        route.MeshSlot = AcquireMeshSlot();
         lock (_routesLock)
             _routes.Add(route);
     }
 
+    /// <summary>Per-publish mesh mask needs one distinct bit per live link (§13.1 dedupe + the loop
+    /// filter are the same mask). 64 concurrent links is the coverage; beyond that a link gets -1 and
+    /// simply always forwards — duplicated bytes rather than a lost message, and past the scale a
+    /// static full mesh is meant for anyway (mesh size n ⇒ n×(n-1)/2 links).</summary>
+    private int AcquireMeshSlot()
+    {
+        lock (_routesLock)
+        {
+            ulong free = ~_meshSlots;
+            if (free == 0)
+                return -1;
+            int bit = System.Numerics.BitOperations.TrailingZeroCount(free);
+            _meshSlots |= 1UL << bit;
+            return bit;
+        }
+    }
+
     private void FinishRoute(Route route)
     {
+        int slot = route.MeshSlot;
+        route.MeshSlot = -1;
         lock (_routesLock)
             _routes.Remove(route);
         // Interest rows this peer announced retire with the link; the sweeper settles the ring
         // (RetireDelivery waits the mini-epoch gate out) exactly as it does for client conns.
         Router.RemoveConn(route);
+        // Slot released LAST, and only after RemoveConn: a publisher that captured the previous
+        // snapshot may still be consulting this bit, so handing the bit to a fresh link before those
+        // rows left every reachable snapshot could suppress a leg. The residual window (one in-flight
+        // publish during a flap) sits inside the documented loss bound — DESIGN §7's kill -9 gate is
+        // "loss <= in-flight window", and at-most-once promises nothing to a peer that is leaving.
+        if (slot >= 0)
+        {
+            lock (_routesLock)
+                _meshSlots &= ~(1UL << slot);
+        }
         // NB: deliberately NOT Stats.ActiveConnections — that counter is the client lane's, /varz
         // publishes it as `active_connections`, and StopAsync waits on it to drain client backlogs.
         // Counting mesh links there made every shutdown burn the full 5 s client deadline waiting on
@@ -388,14 +431,27 @@ public sealed class Server : IAsyncDisposable
         _routeListener = null;
 
         Route[] routes;
+        Task[] sessions;
         lock (_routesLock)
+        {
             routes = [.. _routes];
+            sessions = [.. _routeSessions];
+        }
         foreach (Route r in routes)
             r.RequestClose("server shutting down");
+        // Then FORCE the sockets down. A polite CLOSE is not enough for a clean shutdown: RunAsync parks
+        // on ReceiveAsync/SendAsync, and if StopAsync reaches Pool.Dispose() with a session still alive
+        // its writer releases handles whose chunks are about to be freed — the AccessViolation this
+        // prevents. Abort makes every parked await fault, so each session unwinds on its own thread.
+        foreach (Route r in routes)
+            r.Abort();
 
-        var tasks = new List<Task>(_routeDialers.Count + 1);
+        var tasks = new List<Task>(sessions.Length + _routeDialers.Count + 1);
+        tasks.AddRange(sessions);
         if (_routeAcceptLoop is not null) tasks.Add(_routeAcceptLoop);
         tasks.AddRange(_routeDialers);
+        lock (_routesLock)
+            _routeSessions.Clear();
         _routeDialers.Clear();
         try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
         catch (OperationCanceledException) { }

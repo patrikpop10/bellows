@@ -27,11 +27,16 @@ internal sealed class Subscription
     /// spent on capacity/refs/len/class, and carrying origin there would tax the hot path for a check
     /// this flag makes unnecessary). A bool field, not `is Route`, to keep the fan-out loop type-free.</summary>
     public readonly bool IsRoute;
+    /// <summary>Bit index (0..63) of this route in the per-publish mesh mask, or -1 for a local row.
+    /// Allocated per live link by Server so two links never share a bit; -1 means the fan-out loop
+    /// skips the mask entirely — that is the whole non-mesh cost of the feature.</summary>
+    public readonly int MeshSlot;
     public int Tail;                     // -1 = unbounded; else remaining deliveries
     public int Active = 1;
 
     public Subscription(IDeliveryTarget target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
-        ulong queueId, QueueGroup? group, uint maxMsgs, bool isRoute = false, string? queueKey = null)
+        ulong queueId, QueueGroup? group, uint maxMsgs, bool isRoute = false, string? queueKey = null,
+        int meshSlot = -1)
     {
         Target = target;
         Sid = sid;
@@ -42,6 +47,7 @@ internal sealed class Subscription
         QueueKey = queueKey;
         Group = group;
         IsRoute = isRoute;
+        MeshSlot = isRoute ? meshSlot : -1;   // local rows never consult the mask, whatever is passed
         Tail = maxMsgs == 0 ? -1 : (int)Math.Min(maxMsgs, int.MaxValue - 1);
     }
 }
@@ -513,7 +519,7 @@ internal sealed class Router
 
     /// <summary>Apply a drained batch of peer announcements in ONE snapshot swap (§13.1 batching).
     /// Returns the number of rows changed; per-frame Subscribe() would cost N rebuilds for N frames.</summary>
-    public int ApplyMeshRows(IDeliveryTarget route,
+    public int ApplyMeshRows(IDeliveryTarget route, int meshSlot,
         List<(uint Sid, ulong SubjectId, long[]? Tokens, string SubjectKey, ulong QueueId, byte[]? QueueBytes, string? QueueKey)> rows,
         List<uint> retracted)
     {
@@ -534,7 +540,7 @@ internal sealed class Router
                 }
                 RemoveCoreLocked(route, r.Sid);
                 _subs.Add(new Subscription(route, r.Sid, r.SubjectId, r.Tokens, r.SubjectKey,
-                    r.QueueId, group, 0, isRoute: true, r.QueueKey));
+                    r.QueueId, group, 0, isRoute: true, r.QueueKey, meshSlot));
             }
             foreach (uint sid in retracted)
                 RemoveCoreLocked(route, sid);
@@ -555,53 +561,71 @@ internal sealed class Router
     public void Publish(ulong subjectId, long[] tokens, ReadOnlySpan<byte> subjectBytes,
         ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, bool forwardRoutes = true)
     {
+        // One mechanism does both M9 jobs. `meshSeen` is a per-publish bitmask of which peers this
+        // message has already been legged to:
+        //  * seeded ALL-ONES for a message that arrived FROM the mesh → every route leg is "already
+        //    seen" → local-only delivery, which is the loop filter (§5) with no extra parameter;
+        //  * seeded zero otherwise, and each route leg sets its peer's bit — so a peer that announced
+        //    BOTH `x` and `x.*` gets ONE forwarded copy instead of two. Two rows for one message is the
+        //    duplicate-delivery bug, and it is reachable from ordinary overlapping subscriptions.
+        // No allocation, no cross-thread state: the mask lives on the publishing thread's stack and is
+        // exact by construction (a shared stamp would race and lose messages between concurrent publishers).
+        ulong meshSeen = forwardRoutes ? 0UL : ~0UL;
         RoutingSnapshot snap = Volatile.Read(ref _snap);
         if (snap.Exact.TryGetValue(subjectId, out int blockIdx))
-            DeliverBlock(snap.Blocks[blockIdx], subjectBytes, replyBytes, payload, forwardRoutes);
+            DeliverBlock(snap.Blocks[blockIdx], subjectBytes, replyBytes, payload, ref meshSeen);
 
         if (snap.WildRoot is not null && tokens.Length > 0)
-            MatchNode(snap.WildRoot, tokens, 0, subjectBytes, replyBytes, payload, forwardRoutes);
+            MatchNode(snap.WildRoot, tokens, 0, subjectBytes, replyBytes, payload, ref meshSeen);
     }
 
     private void MatchNode(WNode node, long[] tokens, int i,
         ReadOnlySpan<byte> subjectBytes, ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload,
-        bool forwardRoutes)
+        ref ulong meshSeen)
     {
         int m = tokens.Length;
         if (node.Gt is not null && i < m)
-            DeliverBlock(node.Gt.Block, subjectBytes, replyBytes, payload, forwardRoutes); // '>' eats ≥1 remaining tokens
+            DeliverBlock(node.Gt.Block, subjectBytes, replyBytes, payload, ref meshSeen); // '>' eats ≥1 remaining tokens
         if (i == m)
         {
-            DeliverBlock(node.Block, subjectBytes, replyBytes, payload, forwardRoutes);
+            DeliverBlock(node.Block, subjectBytes, replyBytes, payload, ref meshSeen);
             return;
         }
         if (node.Star is not null)
-            MatchNode(node.Star, tokens, i + 1, subjectBytes, replyBytes, payload, forwardRoutes);
+            MatchNode(node.Star, tokens, i + 1, subjectBytes, replyBytes, payload, ref meshSeen);
         int idx = Array.IndexOf(node.Keys, tokens[i]);
         if (idx >= 0)
-            MatchNode(node.Kids[idx], tokens, i + 1, subjectBytes, replyBytes, payload, forwardRoutes);
+            MatchNode(node.Kids[idx], tokens, i + 1, subjectBytes, replyBytes, payload, ref meshSeen);
     }
 
     private void DeliverBlock(in SubjectBlock block, ReadOnlySpan<byte> subjectBytes,
-        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, bool forwardRoutes)
+        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, ref ulong meshSeen)
     {
         foreach (var s in block.Plain)
-            Deliver(s, subjectBytes, replyBytes, payload, forwardRoutes);
+            Deliver(s, subjectBytes, replyBytes, payload, ref meshSeen);
         foreach (var g in block.Groups)
         {
             var member = g.Pick();
             if (member is not null)
-                Deliver(member, subjectBytes, replyBytes, payload, forwardRoutes);
+                Deliver(member, subjectBytes, replyBytes, payload, ref meshSeen);
         }
     }
 
     private void Deliver(Subscription s, ReadOnlySpan<byte> subjectBytes,
-        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, bool forwardRoutes)
+        ReadOnlySpan<byte> replyBytes, ReadOnlySpan<byte> payload, ref ulong meshSeen)
     {
         if (Volatile.Read(ref s.Active) == 0)
             return;
-        if (s.IsRoute && !forwardRoutes)
-            return; // M9 loop filter: traffic that arrived from the mesh is never re-forwarded
+        if (s.MeshSlot >= 0)
+        {
+            // Mesh leg: consult/claim this peer's bit. Covers both the local-only publish above and
+            // overlapping interest from the same peer. -1 (every local client row) skips this entirely,
+            // so a non-mesh node pays nothing for the mechanism.
+            ulong bit = 1UL << s.MeshSlot;
+            if ((meshSeen & bit) != 0)
+                return;
+            meshSeen |= bit;
+        }
         if (s.Tail >= 0)
         {
             int remaining = Interlocked.Decrement(ref s.Tail);

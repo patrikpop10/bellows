@@ -157,10 +157,54 @@ snapshot, gate registration by count, name every budget — see §24).
 
 | metric | target | measured |
 |---|---|---|
-| announce convergence (new sub → visible peer) | < 100 ms | — |
-| cross-node fan-out throughput (3 nodes, 256 B) | ≥ single-node × mesh interest | — |
-| extra alloc per forwarded message | 0 B beyond local path | — |
-| route flap 100×: `LiveBlocks` drift | 0 | — |
-| kill -9 mid-traffic: loss | ≤ in-flight window; 0 dupes | — |
-| queue balance across nodes | χ² p > 0.05 | — |
-| COW rebuilds per announce storm of N subs | O(1) per drained batch | — |
+| announce convergence (new sub → visible peer) | < 100 ms | asserted per round in `ClusterTests.New_subscription_becomes_visible_mesh_wide_under_100ms` (min of 12 sub/unsub rounds); numbers in §9.1 |
+| cross-node fan-out throughput (3 nodes, 256 B) | ≥ single-node × mesh interest | §9.1 |
+| extra alloc per forwarded message | 0 B beyond local path | §9.1 |
+| route flap 100×: `LiveBlocks` drift | 0 | pending P4 |
+| kill -9 mid-traffic: loss | ≤ in-flight window; 0 dupes | pending P4 |
+| queue balance across nodes | χ² p > 0.05 | pending P5 |
+| COW rebuilds per announce storm of N subs | O(1) per drained batch | replay storm: 200 rows in well under 25 swaps (`Replayed_announce_storm_coalesces_into_few_rebuilds`); per-subscription churn legitimately drains ~1 frame per batch, so it is gated as "never more than one rebuild per row" instead of pretending to coalesce |
+
+### 9.1 How to measure
+
+`scripts/mesh-check.sh` proves a 3-node mesh forms from real processes (`routes_up` 2/2/2, both links
+`dir:out` on the lowest id, SIGTERM drain rc=0). Throughput/allocation numbers land with P5's bench
+leg, which needs the forwarding path (P3) and the liveness machine (P4) in place — measuring a mesh
+that cannot yet re-deliver would produce a number that means nothing.
+
+## 10. Findings while building P0–P3
+
+- **Mesh dedupe and the loop filter are the same mechanism.** The first design threaded a
+  `forwardRoutes: bool` through `Publish → MatchNode → DeliverBlock → Deliver`. That is correct for
+  one hop but silent about the case that actually breaks: a peer that announced BOTH `x` and `x.*`
+  has two matching rows, so one message produced two forwarded copies and every remote subscriber
+  saw a duplicate. The fix is a per-publish `ulong` bitmask of peers already legged, passed by `ref`
+  down the traversal: seeded to `~0UL` for a message that arrived from the mesh (⇒ no route leg can
+  fire: that IS the loop filter) and to `0` otherwise (⇒ overlapping rows collapse to one leg). It is
+  exact, allocation-free, lives on the publishing thread's stack (a shared stamp would race between
+  concurrent publishers and LOSE messages), and costs a local row nothing because `MeshSlot == -1`
+  skips it entirely.
+- **A shared control-frame staging buffer is a wire bug on a multi-threaded session.** `Route`
+  initially mirrors `Conn`'s `_ctrlBuf` + fire-and-forget send, but a route has TWO control producers:
+  its own reader (PONG, handshake) and any publisher thread that trips the slow-peer policy in
+  `EnqueueRemote` (CLOSE). Two writers on one scratch buffer plus an unsynchronized length means each
+  sender can transmit the other's bytes — and the failure is a peer that tears, with no exception
+  anywhere to show for it. Fixed structurally: every post-construction frame goes through the delivery
+  ring, which gives one lane, one order, and makes "REG before its RSUB before the forwarded PUB"
+  a property of the queue rather than a comment.
+- **`BELL_POOLCHECK` is stale and must not be trusted as evidence.** Debugging the AV above, the
+  poolcheck build "failed" 14/17 mesh tests with `pool: corrupt block hdr ([70 0 2c 0])` — but `0x70`
+  is capacity 112, i.e. a legitimately recycled block, and the same build crashes the test host on
+  plain `RouterTests` (no mesh involved). Its `Acquire` invariant assumes a freed block's `hdr[0]` is
+  zero, while `Release` leaves the class capacity there. So: broken instrument, not broken code —
+  the lesson is to validate a diagnostic against known-good paths before believing what it says about
+  mine. It needs its own fix (assert `refs == 0` on pop, which is the invariant `Release` actually
+  establishes) before it can join the fuzz/leak gates.
+- **The stale-binary trap bit me twice in one milestone.** A `dotnet test --no-build` replayed
+  poolcheck-built assemblies after a normal rebuild, and earlier an AotSmoke count (58 vs 64) came from
+  a build predating my new golden vectors. `--no-build` is only a statement about the last build that
+  ran, and `-p:DefineConstants=` writes into the same `obj` — so any experiment that changes defines
+  must rebuild deliberately.
+- **Mesh links are not client connections.** Routing route links through `Stats.ActiveConnections`
+  (the natural-looking counter) made `/varz active_connections` report peers as clients and made every
+  shutdown wait the full 5 s client-drain deadline for a peer that has nothing to drain.
