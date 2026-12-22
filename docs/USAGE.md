@@ -134,3 +134,56 @@ await server.DrainAsync(TimeSpan.FromSeconds(5));   // graceful; StopAsync() for
 
 Everything message-shaped is native memory (`MsgBufPool`): `server.Pool.Outstanding` returns to
 0 under quiescence — the built-in leak canary (`LeakCanary_*` tests + stress harness gate it).
+
+## 5. Typed bus (`Bellows.Messaging`)
+
+The layer above the byte API: messages are records, topics are attributes, consumers are classes —
+everything bound at compile time (source generator, closed generics, zero reflection; the
+`Bellows.Messaging.AotSmoke` proves it natively, `messaging-aot` CI leg).
+
+```csharp
+[Message("orders.*")]                     // subscribe pattern (wildcards legal)
+[MemoryPackable]                          // D-3 codec — required, enforced (BELLM002)
+public sealed partial record OrderPlaced  // must be partial
+{
+    public required string Region { get; init; }
+    public decimal Total { get; init; }
+}
+
+public sealed class Audit : IConsumer<OrderPlaced>
+{
+    public ValueTask Consume(MessageContext ctx, OrderPlaced m)
+    {
+        Console.WriteLine($"{ctx.Subject}: {m.Total}");
+        ctx.Reply(new Ack { Ok = true });         // when the delivery came from RequestAsync
+        return default;
+    }
+}
+
+await using var bus = await BellowsBus.CreateAsync(o => o
+    .Connect("127.0.0.1:4222", c => c.Token("secret").AutoReconnect())
+    .UseMiddleware<Metrics>()                     // filters: woven once per endpoint×type
+    .Endpoint("audit", e => e
+        .QueueGroup("workers")                    // competing consumers
+        .Concurrency(4)                           // default 1 = zero-hop pump lane (span decode)
+        .Consume<OrderPlaced, Audit>()
+        .OnError((ex, ctx) => log.Fail(ctx.Subject, ex))));
+
+bus.Publish("orders.eu", new OrderPlaced { Region = "eu", Total = 9.99m });
+var ack = await bus.RequestAsync<OrderPlaced, Ack>("orders.billing", req);
+```
+
+Rules that matter:
+
+- **Publish subjects are concrete** (`D-2`): patterns are subscribe-side only; the generator
+  rejects malformed topics (`BELLM004`), the bus rejects wildcards at publish (`ArgumentException`).
+- **At-most-once stays** (§6 of `docs/MESSAGING.md`): `ctx.Ack()`/`OnError` are observation, not
+  redelivery — failures count in `bus.HandlerFailures` / `bus.DecodeFailures`, the lane survives.
+  Schema skew (producer `Version` bump) throws `SchemaMismatchException` instead of misparsing.
+- **Consumer instances are singletons per binding** (factory runs at registration; the hot path
+  allocates no consumer object).
+- NativeAOT apps publishing with this lib need the scoped `--nowarn` brace for MemoryPack's
+  runtime-dead dynamic resolver — see `tests/Bellows.Messaging.AotSmoke/*.csproj` (copy the two
+  `IlcArg` lines) — justified in `docs/MESSAGING.md` §9.
+- Side-by-side samples: `examples/chat` (raw client) vs `examples/chat-bus` (typed bus) — same
+  wire, half the lines.

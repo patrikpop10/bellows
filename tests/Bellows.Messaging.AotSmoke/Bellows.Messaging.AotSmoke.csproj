@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- P4 gate (docs/MESSAGING.md §7): the messaging layer EXECUTES under NativeAOT — generator
+       bindings, MemoryPack source-gen formatters, codec framing, the live bus over loopback
+       sockets, filters, typed request/reply. Proves the shipped-artifact story, not the build. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <PublishAot>true</PublishAot>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bellows/Bellows.csproj" />
+    <ProjectReference Include="../../src/Bellows.Client/Bellows.Client.csproj" />
+    <ProjectReference Include="../../src/Bellows.Messaging/Bellows.Messaging.csproj" />
+    <ProjectReference Include="../../src/Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- MemoryPack's dynamic-resolver fallback (reflection GetMethod / MakeGenericType) is static-
+         reachable in the link graph but DEAD at runtime here: every message type in this binary is
+         [MemoryPackable]-enforced (BELLM002), so its formatter is source-gen registered before
+         Main. The trim/AOT analyzer cannot prove the unreachability — this project's own existence
+         (this file's roundtrips + live bus, all passing natively) IS the proof. Scoped here, never
+         in the library: consumers making the same belt (BELLM002) get the same brace. -->
+    <IlcArg Include="--nowarn" />
+    <IlcArg Include="IL2026,IL2055,IL2057,IL2058,IL2060,IL2062,IL2067,IL2070,IL2072,IL2075,IL2077,IL2087,IL2090,IL2091,IL2111,IL3050" />
+  </ItemGroup>
+
+</Project>

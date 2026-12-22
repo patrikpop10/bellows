@@ -7,6 +7,11 @@ on:
   push:
     tags: ['v*']
 
+# releases must never be cancelled mid-publish; concurrent tags serialize per-branch ref group
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 

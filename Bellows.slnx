@@ -6,9 +6,10 @@
     <Project Path="src/Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Bellows.Messaging.AotSmoke/Bellows.Messaging.AotSmoke.csproj" />
+    <Project Path="tests/Bellows.Messaging.Tests/Bellows.Messaging.Tests.csproj" />
     <Project Path="tests/Bellows.Tests/Bellows.Tests.csproj" />
     <Project Path="tests/Bellows.AotSmoke/Bellows.AotSmoke.csproj" />
-    <Project Path="tests/Bellows.Messaging.Tests/Bellows.Messaging.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/Bellows.BusBench/Bellows.BusBench.csproj" />
@@ -18,6 +19,7 @@
   </Folder>
   <Folder Name="/examples/">
     <Project Path="examples/chat/chat.csproj" />
+    <Project Path="examples/chat-bus/chat-bus.csproj" />
   </Folder>
   <Folder Name="/bench/">
     <Project Path="bench/Bellows.Bench/Bellows.Bench.csproj" />

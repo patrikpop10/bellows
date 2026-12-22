@@ -132,7 +132,7 @@ a live span cannot legally cross the thread handoff.
 | P1 ✅ | Generator: metadata + MemoryPack wiring + diagnostics; roundtrip unit tests | `BELLM` diagnostics tested, 0-alloc flat read/write |
 | P2 ✅ | `BellowsBus` + endpoints + queue groups + filters + typed `RequestAsync`; live loopback integration tests (reuses the existing server harness) | Messaging tests green on bcl + AOT-interop jobs |
 | P3 ✅ | Perf pass: `bench/` harness vs raw client + allocation gate in CI; decide the client span-copy patch on data | budgets in §5 met or amended in writing |
-| P4 | AOT smoke leg for the messaging layer (publish→serve→consume round-trip in the release binary matrix), docs/USAGE.md section, example app | ci.yml gains `messaging-aot` leg |
+| P4 ✅ | AOT smoke leg for the messaging layer (publish→serve→consume round-trip in the release binary matrix), docs/USAGE.md section, example app | ci.yml gains `messaging-aot` leg |
 
 ## 8. Decisions (frozen 2026-12-18)
 
@@ -165,6 +165,15 @@ P0 can start: project skeleton + attributes + interfaces compiling AOT-clean wit
   frame loop — the closed-generic `DeliverSpan` never retains the span (ref-struct discipline
   makes misuse a compile error). `SubscribeSpan` replays sid-stable on reconnect like the others.
 - **P3 measurement hygiene**: a stray `bell serve` on the box silently starved pump threads and
-  faked a hang — bench numbers require a quiet machine. BACKLOG (user request, after P4 closes):
-  a single-server guard so only one `bell serve` can bind per machine (advisory lockfile or a
-  fixed discovery port probe), documented in OPS.
+  faked a hang — bench numbers require a quiet machine. (The follow-up it spawned — one-serve-
+  per-machine lock, `bell stop`, `bell serve --f` — shipped in v0.1.3/v0.1.4.)
+- **P4 AOT brace (documented decision)**: `Bellows.Messaging.AotSmoke` publishes clean only with
+  ilc `--nowarn` for MemoryPack's reflection/dynamic-resolver diagnostics (IL2026/2055/2057/2058/
+  2060/2062/2067/2070/2072/2075/2077/2087/2090/2091/2111/3050). Why this is honest, not a shrug:
+  those code paths (formatter fallback, `MakeGenericType` resolvers) are static-reachable in the
+  link graph but runtime-UNREACHABLE while BELLM002 holds — every `[Message]` type is
+  `[MemoryPackable]`, so source-gen formatters register at module-init before Main and the dynamic
+  resolver is never asked. The proof is empirical: the 10-check native run (roundtrips, live bus,
+  req/reply) would CRASH at runtime if a suppressed path were live — warnings can lie, SIGSEGVs
+  don't. Scoped to publishing projects that take the bus (copy the two `IlcArg` lines), never
+  globally, never in the library build (which stays analyzer-strict).

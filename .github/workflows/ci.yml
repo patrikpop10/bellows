@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# stacked pushes supersede each other; a PR redoing the base's run cancels the old one
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-test:
     strategy:
@@ -138,3 +143,33 @@ jobs:
         run: dotnet run --project tools/Bellows.Stress -c Release --no-build -- wire --rounds 3000 --seed 9
       - name: churn 2k x 8
         run: dotnet run --project tools/Bellows.Stress -c Release --no-build -- churn --conns 2000 --cycles 8
+
+  # P4 (docs/MESSAGING.md §7): the typed bus EXECUTES under NativeAOT — generator bindings,
+  # MemoryPack source-gen formatters, live loopback bus on the span lane, filters, typed
+  # request/reply, schema-skew refusal. The csproj's ilc --nowarn braces MemoryPack's
+  # dynamic-resolver code (static-reachable, runtime-dead while BELLM002 holds); the checks
+  # passing natively ARE the reachability proof — a live dynamic path would fail here, not warn.
+  messaging-aot:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+            install: sudo apt-get update && sudo apt-get install -y clang
+          - os: windows-2022
+            rid: win-x64
+            install: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Toolchain
+        if: matrix.install != ''
+        run: ${{ matrix.install }}
+      - name: Publish messaging AOT smoke
+        run: dotnet publish tests/Bellows.Messaging.AotSmoke -c Release -r ${{ matrix.rid }}
+      - name: Run smoke
+        run: ./tests/Bellows.Messaging.AotSmoke/bin/Release/net11.0/${{ matrix.rid }}/publish/Bellows.Messaging.AotSmoke${{ matrix.os == 'windows-2022' && '.exe' || '' }}
