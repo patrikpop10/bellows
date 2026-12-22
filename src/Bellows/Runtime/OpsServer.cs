@@ -150,6 +150,9 @@ internal sealed class OpsServer : IAsyncDisposable
         Jv("route_port", _server.RouteEndpoint.ToString());
         Jv("routes_up", _server.RouteCount.ToString());
         sb.Append("\"route_table\":").Append(_server.RouteTableJson()).Append(',');
+        // post-1.0 NATS bridge: is the port open, and how many text clients are attached.
+        Jv("nats_port", _server.NatsEndpoint.ToString());
+        Jv("nats_clients", _server.NatsConnections.ToString());
         Jv("pool_outstanding", _server.Pool.Outstanding.ToString());
         Jv("pool_chunk_bytes", _server.Pool.ChunkBytes.ToString());
         Jv("native_live_blocks", NativeBlock.LiveBlocks.ToString());

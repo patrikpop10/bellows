@@ -98,6 +98,9 @@ void PrintUsage()
                       [--routes h1:p1,h2:p2] [--route-port N] [--route-token T]
                       (M9 mesh: --routes dials peers as routes; --route-token is REQUIRED with it,
                        --route-port defaults to --port+1, and every node needs a distinct --id)
+          bell serve  ... [--nats-port 4223]
+                      (post-1.0 bridge: accepts NATS text clients -- nats.go, natscli -- on that port,
+                       sharing subjects, queue groups and the mesh with BWP clients; no headers yet)
           bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]
           bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port] [--token T]
           bell req    SUBJECT [MESSAGE] [--url host:port] [--token T]
@@ -176,6 +179,8 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
         Routes = routes,
         RouteToken = routeToken,
         RoutePort = int.TryParse(Flag("route-port", "BELLOWS_ROUTE_PORT"), out int rp) ? rp : -1,
+        // post-1.0 NATS ingest bridge: nats.go/natscli clients on their own port. Off unless asked for.
+        NatsPort = int.TryParse(Flag("nats-port", "BELLOWS_NATS_PORT"), out int np) ? np : -1,
     };
     if (routes.Length > 0 && Flag("id", "BELLOWS_ID") is null)
         Console.Error.WriteLine($"bell serve: mesh needs distinct --id per node (link ownership); using '{cfg.ServerId}'");
@@ -251,8 +256,12 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
     {
         var server = new Server(cfg);
         await server.StartAsync(new IPEndPoint(IPAddress.Any, cfg.Port));
+        // Every listening port, on one line: with the bridge and the mesh lane this is the first thing
+        // an operator (and `docker logs`) needs to see that the right surfaces are actually open.
         Console.WriteLine($"bell serve: {cfg.ServerId} on :{server.Port} (BWP v0)" +
-            (cfg.OpsPort >= 0 ? $" ops :{server.OpsHttpPort}" : ""));
+            (cfg.OpsPort >= 0 ? $" ops :{server.OpsHttpPort}" : "") +
+            (server.RouteEndpoint > 0 ? $" routes :{server.RouteEndpoint}" : "") +
+            (server.NatsEndpoint > 0 ? $" nats :{server.NatsEndpoint}" : ""));
 
         var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.TrySetResult(); };

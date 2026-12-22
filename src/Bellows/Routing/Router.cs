@@ -5,6 +5,20 @@ using Bellows.Runtime;
 
 namespace Bellows.Routing;
 
+/// <summary>The wire format a matched subscription must be encoded for (M9 route mesh, post-1.0 NATS
+/// bridge). <see cref="Route"/> is the only value whose rows are remote interest: they are excluded
+/// from the mesh delta (never re-announced) and from the per-publish mask's "local" meaning.</summary>
+internal enum TargetWire : byte
+{
+    /// <summary>A local BWP client connection: encode DELIVER.</summary>
+    Client = 0,
+    /// <summary>A mesh peer: encode PUB, and treat as remote interest.</summary>
+    Route = 1,
+    /// <summary>A NATS text-protocol client accepted by the ingest bridge: encode MSG. It is LOCAL
+    /// interest for the mesh — the bridge is a front door, not a second routing domain.</summary>
+    Nats = 2,
+}
+
 /// <summary>One active subscription (canonical object; snapshots reference it). Tail and Active
 /// are interlocked because the delivery path mutates them from arbitrary publisher threads.</summary>
 internal sealed class Subscription
@@ -19,14 +33,16 @@ internal sealed class Subscription
     /// an RSUB carries the group name to a peer that has never seen our alias space.</summary>
     public readonly string? QueueKey;
     public readonly QueueGroup? Group;
-    /// <summary>M9: this row's target is a mesh route, not a local client. Two consequences, both
-    /// structural: the encoded frame is a PUB (a peer is not a subscriber with an sid — it is another
-    /// routing domain), and a message that ARRIVED from a route must not traverse route rows again,
-    /// which is what makes the mesh loop-free without a per-message origin tag (§11 correction: the
-    /// "reserved MessageRef.origin slot" was never materialized — the MsgBuf header's 16 bytes are all
-    /// spent on capacity/refs/len/class, and carrying origin there would tax the hot path for a check
-    /// this flag makes unnecessary). A bool field, not `is Route`, to keep the fan-out loop type-free.</summary>
-    public readonly bool IsRoute;
+    /// <summary>Which wire this row's frame must be encoded for, and what the fan-out rules say about
+    /// it. A field, not `is Route`/`is Nats`, so the hot fan-out loop stays type-free.
+    ///
+    /// M9's plan put loop detection on "the reserved 16-byte MessageRef.origin slot"; that slot never
+    /// existed (§11 corrected, DESIGN §25), and loop-freedom is structural instead: a message that
+    /// arrived from a peer never traverses Route rows again. Post-1.0 note: a NATS bridge subscriber is
+    /// LOCAL interest for mesh purposes — it is announced to peers like any BWP subscriber — so
+    /// "route-ness" (delta skip, mask, ingress filter) and "wire kind" (which encoder) had to stop
+    /// being the same boolean.</summary>
+    public readonly TargetWire Wire;
     /// <summary>Bit index (0..63) of this route in the per-publish mesh mask, or -1 for a local row.
     /// Allocated per live link by Server so two links never share a bit; -1 means the fan-out loop
     /// skips the mask entirely — that is the whole non-mesh cost of the feature.</summary>
@@ -39,7 +55,7 @@ internal sealed class Subscription
     public int Active = 1;
 
     public Subscription(IDeliveryTarget target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
-        ulong queueId, QueueGroup? group, uint maxMsgs, bool isRoute = false, string? queueKey = null,
+        ulong queueId, QueueGroup? group, uint maxMsgs, TargetWire wire = TargetWire.Client, string? queueKey = null,
         int meshSlot = -1)
     {
         Target = target;
@@ -50,8 +66,8 @@ internal sealed class Subscription
         QueueId = queueId;
         QueueKey = queueKey;
         Group = group;
-        IsRoute = isRoute;
-        MeshSlot = isRoute ? meshSlot : -1;   // local rows never consult the mask, whatever is passed
+        Wire = wire;
+        MeshSlot = wire == TargetWire.Route ? meshSlot : -1;   // only mesh legs consult the mask
         Tail = maxMsgs == 0 ? -1 : (int)Math.Min(maxMsgs, int.MaxValue - 1);
     }
 }
@@ -198,7 +214,7 @@ internal sealed class Router
     // ---- writer side -----------------------------------------------------------------------------
 
     public bool Subscribe(IDeliveryTarget target, uint sid, ulong subjectId, long[]? tokens, string subjectKey,
-        ulong queueId, byte[]? queueBytes, uint maxMsgs, bool isRoute = false)
+        ulong queueId, byte[]? queueBytes, uint maxMsgs, TargetWire wire = TargetWire.Client)
     {
         lock (_write)
         {
@@ -218,7 +234,7 @@ internal sealed class Router
                 }
             }
             _subs.Add(new Subscription(target, sid, subjectId, tokens, subjectKey, queueId, group, maxMsgs,
-                isRoute, queueBytes is null ? null : System.Text.Encoding.UTF8.GetString(queueBytes)));
+                wire, queueBytes is null ? null : System.Text.Encoding.UTF8.GetString(queueBytes)));
             PublishLocked();
         }
         // AFTER the lock: dispatching to the mesh takes the route-table lock, and route teardown takes
@@ -490,8 +506,8 @@ internal sealed class Router
         var next = new Dictionary<(string Subject, string? Queue), int>(_meshInterest.Count);
         foreach (var s in _subs)
         {
-            if (s.IsRoute)
-                continue;
+            if (s.Wire == TargetWire.Route)
+                continue;   // remote interest is never re-announced (mesh loop rule)
             (string, string?) key = (s.SubjectKey, s.QueueKey);
             next.TryGetValue(key, out int n);
             if (n < ushort.MaxValue) n++;   // saturating: "at least this many" is all the peer needs
@@ -591,7 +607,7 @@ internal sealed class Router
                 }
                 RemoveCoreLocked(route, r.Sid);
                 var row = new Subscription(route, r.Sid, r.SubjectId, r.Tokens, r.SubjectKey,
-                    r.QueueId, group, 0, isRoute: true, r.QueueKey, meshSlot);
+                    r.QueueId, group, 0, TargetWire.Route, r.QueueKey, meshSlot);
                 Volatile.Write(ref row.MeshWeight, Math.Max(1, r.Weight));
                 _subs.Add(row);
             }
@@ -716,13 +732,20 @@ internal sealed class Router
             }
         }
 
-        // M9: a peer is a routing domain, not a subscriber — the mesh carries PUBs (there is no sid
-        // to address). Header width differs by exactly one u32, so the size math branches too.
-        int fixedBytes = s.IsRoute ? PubFixed.WireSize : DeliverFixed.WireSize;
-        int frameSize = Bwp.FrameHeaderSize + fixedBytes
-                        + 2 + subjectBytes.Length
-                        + (replyBytes.IsEmpty ? 0 : 2 + replyBytes.Length)
-                        + payload.Length;
+        // One place decides "which wire, how many bytes, which encoder" — sizing and encoding must
+        // agree exactly, so they live together rather than in two conditionals a refactor can desync.
+        int frameSize = s.Wire switch
+        {
+            // Bridge subscriber: text MSG. subject/reply travel inline (NATS has no alias space), and
+            // the sid is the one the NATS client chose in its SUB.
+            TargetWire.Nats => Protocol.Nats.NatsFrames.MsgSize(subjectBytes, replyBytes, s.Sid, payload.Length),
+            // Mesh peer: a peer is a routing domain, not a subscriber with an sid — so a PUB. One u32
+            // narrower than DELIVER, which is the whole hot-path difference.
+            TargetWire.Route => Bwp.FrameHeaderSize + PubFixed.WireSize + 2 + subjectBytes.Length
+                                + (replyBytes.IsEmpty ? 0 : 2 + replyBytes.Length) + payload.Length,
+            _ => Bwp.FrameHeaderSize + DeliverFixed.WireSize + 2 + subjectBytes.Length
+                 + (replyBytes.IsEmpty ? 0 : 2 + replyBytes.Length) + payload.Length,
+        };
         long buf;
         try
         {
@@ -730,10 +753,18 @@ internal sealed class Router
             var w = new BinWriter(MsgBuf.AsSpan(buf, frameSize));
             SubjectRef subject = SubjectRef.OfInline(subjectBytes);
             SubjectRef reply = replyBytes.IsEmpty ? SubjectRef.None : SubjectRef.OfInline(replyBytes);
-            if (s.IsRoute)
-                Frames.WritePub(ref w, subject, reply, payload);
-            else
-                Frames.WriteDeliver(ref w, s.Sid, subject, reply, payload);
+            switch (s.Wire)
+            {
+                case TargetWire.Nats:
+                    Protocol.Nats.NatsFrames.WriteMsg(ref w, subjectBytes, s.Sid, replyBytes, payload);
+                    break;
+                case TargetWire.Route:
+                    Frames.WritePub(ref w, subject, reply, payload);
+                    break;
+                default:
+                    Frames.WriteDeliver(ref w, s.Sid, subject, reply, payload);
+                    break;
+            }
             MsgBuf.SetLength(buf, (int)w.Position);
         }
         catch (Exception)

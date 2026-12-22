@@ -34,6 +34,12 @@ public sealed record ServerConfig
     /// <summary>Byte budget for in-flight deliveries before the connection is declared slow (B10).</summary>
     public long MaxPendingBytes { get; init; } = 8L << 20;
     public Caps Caps { get; init; } = Caps.None;
+
+    /// <summary>post-1.0 NATS ingest bridge: -1 = off, 0 = ephemeral (tests), ≥1 = listen there.
+    /// A separate port rather than a detection mode, so the BWP rule "HELLO is the first bytes the
+    /// server sends" (PROTOCOL §4) never has to become "wait and guess" (docs/CLUSTERING.md's route-port
+    /// reasoning applies verbatim).</summary>
+    public int NatsPort { get; init; } = -1;
     /// <summary>Ops HTTP port (/varz + /healthz, DESIGN §1 M5): -1 = disabled, 0 = ephemeral.</summary>
     public int OpsPort { get; init; } = -1;
 
@@ -81,6 +87,21 @@ public sealed class Server : IAsyncDisposable
     private readonly Lock _routesLock = new();
     private readonly List<Task> _routeSessions = [];
     private ulong _meshSlots;
+    // post-1.0 NATS bridge: text-protocol clients on their own listener.
+    private readonly List<NatsConn> _nats = [];
+    private readonly Lock _natsLock = new();
+    private readonly List<Task> _natsSessions = [];
+    private Socket? _natsListener;
+    private Task? _natsAcceptLoop;
+    private Task? _natsPingLoop;
+
+    /// <summary>Bound bridge port, 0 when the bridge is off.</summary>
+    public int NatsEndpoint { get; private set; }
+    /// <summary>Bridge clients that completed CONNECT.</summary>
+    public int NatsConnections
+    {
+        get { lock (_natsLock) { int n = 0; foreach (var c in _nats) if (!c.IsClosed) n++; return n; } }
+    }
     private Socket? _routeListener;
     private Task? _routeAcceptLoop;
     private Task? _meshPingLoop;
@@ -183,6 +204,9 @@ public sealed class Server : IAsyncDisposable
         // Mesh lane first: it is engine-independent (BCL on both) and must be listening before a peer
         // dial is likely to arrive, otherwise the first join attempt races our own startup.
         StartRouting();
+        // Bridge lane alongside it: same engine independence. NATS clients connect unprompted, so the
+        // only ordering that matters is being listening before the first CONNECT arrives.
+        StartNatsBridge();
         if (Config.Engine == ServerEngine.EpollReactor)
         {
             if (!Anvil.Interop.Os.IsLinux)
@@ -278,6 +302,94 @@ public sealed class Server : IAsyncDisposable
     /// StartAsync BEFORE the engine branch, because the mesh lane is BCL on BOTH engines: routes are
     /// few, long-lived and server-owned, while the engine decision (B16) is about client fan-out.
     /// A route is an IDeliveryTarget, so a reactor server fans out into these lanes unchanged.</summary>
+    /// <summary>Start the NATS bridge listener + prober. Called from StartAsync like StartRouting, for
+    /// the same reason: the bridge lane is engine-independent BCL, so a reactor server can still serve
+    /// nats.go clients while its own client fan-out stays on the reactor.</summary>
+    private void StartNatsBridge()
+    {
+        if (Config.NatsPort < 0)
+            return;
+        _natsListener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        _natsListener.Bind(new IPEndPoint(IPAddress.Any, Config.NatsPort));
+        _natsListener.Listen(512);
+        NatsEndpoint = ((IPEndPoint)_natsListener.LocalEndPoint!).Port;
+        _natsAcceptLoop = NatsAcceptLoopAsync(_cts.Token);
+        _natsPingLoop = NatsPingLoopAsync(_cts.Token);
+    }
+
+    private async Task NatsAcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            Socket sock;
+            try { sock = await _natsListener!.AcceptAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+            catch (SocketException) { break; }
+            sock.NoDelay = true;
+            var conn = new NatsConn(this, new Bellows.Transport.SocketTransport(sock));
+            Task session = FinishNatsAsync(conn);
+            lock (_natsLock)
+            {
+                _nats.Add(conn);
+                _natsSessions.Add(session);
+            }
+        }
+    }
+
+    private async Task FinishNatsAsync(NatsConn conn)
+    {
+        await conn.RunAsync(_cts.Token).ConfigureAwait(false);
+        lock (_natsLock)
+        {
+            _nats.Remove(conn);
+            _natsSessions.RemoveAll(t => t.IsCompleted);
+        }
+        // Rows leave the router before anything else is released: they are the only thing that still
+        // treats this lane as a delivery target. M9 learned the inverse ordering the hard way.
+        Router.RemoveConn(conn);
+    }
+
+    /// <summary>NATS servers PING their clients; a client that stops answering is gone, and its
+    /// subscriptions must be released rather than kept as a zombie quietly absorbing fan-out. One
+    /// missed PING is a hiccup, so the budget is deliberately generous.</summary>
+    private async Task NatsPingLoopAsync(CancellationToken ct)
+    {
+        int interval = (int)Math.Max(1000u, Config.PingIntervalMs);
+        long budget = interval * 4L;
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Task.Delay(interval, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            NatsConn[] conns;
+            lock (_natsLock)
+                conns = [.. _nats];
+            long now = Environment.TickCount64;
+            foreach (NatsConn c in conns)
+            {
+                if (c.IsClosed)
+                    continue;
+                if (now - c.LastPongMs > budget)
+                {
+                    c.TearStale();
+                    continue;
+                }
+                c.SendPing();
+            }
+        }
+    }
+
+    internal void NatsClientJoined(NatsConn conn) => _ = conn;  // hook kept for $SYS telemetry (post-1.0 #4)
+
+    /// <summary>Bridge introspection, mirroring RoutesDump: "why is this client not getting traffic"
+    /// must be answerable without attaching a debugger to a container.</summary>
+    public string NatsDump()
+    {
+        NatsConn[] conns;
+        lock (_natsLock)
+            conns = [.. _nats];
+        return string.Join('\n', conns.Select(c => "  " + c.DebugState()));
+    }
+
     private void StartRouting()
     {
         int? port = Config.RoutePort switch
@@ -499,6 +611,28 @@ public sealed class Server : IAsyncDisposable
         static string Esc(string v) => v.Replace("\\", "\\\\").Replace("\"", "\\\"");
     }
 
+    /// <summary>Stop the bridge: close the listener, ask each client to unwind, join with a bounded
+    /// wait — and never reach Pool.Dispose() before those sessions are gone.</summary>
+    private async Task StopNatsBridgeAsync()
+    {
+        if (_natsListener is null && _natsAcceptLoop is null)
+            return;
+        _natsListener?.Close();
+        _natsListener = null;
+        NatsConn[] conns;
+        Task[] sessions;
+        lock (_natsLock)
+        {
+            conns = [.. _nats];
+            sessions = [.. _natsSessions];
+            _natsSessions.Clear();
+        }
+        foreach (NatsConn c in conns)
+            c.RequestClose("server shutting down");
+        try { await Task.WhenAll(sessions).WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+        catch (Exception) { }
+    }
+
     /// <summary>Tear the mesh lane: stop accepting, CLOSE every link, join the supervisor loops with a
     /// bounded wait. Idempotent — StopAsync can be reached from DisposeAsync after DrainAsync.</summary>
     private async Task StopRoutingAsync()
@@ -587,6 +721,7 @@ public sealed class Server : IAsyncDisposable
             await _ops.DisposeAsync().ConfigureAwait(false);
             _ops = null;
         }
+        await StopNatsBridgeAsync().ConfigureAwait(false);
         await StopRoutingAsync().ConfigureAwait(false);
         if (_reactor is not null)
         {
