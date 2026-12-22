@@ -32,11 +32,19 @@ machine powered off (77 min, 169 telemetry rows — no drain/completion marker i
 working, not a leak) — while RSS floors crept 36.9→46.9 MB across cycles, the same unexplained creep
 the handover flagged. Suite 169 + 48 messaging, green ×3; benchmarks in `docs/BENCHMARKS.md`
 (best cell 3.85 M deliveries/s exact, gnatsd measured).
-Next: post-1.0 backlog (NATS ingest bridge, TLS, `MPUB`, JetStream-lite — DESIGN §7 tail). Open
+post-1.0 step 1 ✅ — the **NATS ingest bridge**: `nats.go`/natscli clients connect to a dedicated
+`--nats-port`, and their subscriptions are ordinary local interest, so they interoperate with BWP
+clients and cross the M9 mesh in both directions. Verified with raw-socket tests (12), the real natscli
+(7 checks incl. inbox muxing and queue split), and three containers (`docker compose`). Plus first-class
+**Docker support** (`Dockerfile`, `docker-compose.yml`, two acceptance scripts). Next: TLS, `MPUB`,
+JetStream-lite — DESIGN §7 tail. Open
 non-code items: M6's 12-h soak still needs one uninterrupted powered window (`scripts/soak.sh`,
 harness hardened and validated in M9), and M9's named gaps in `docs/PORTABILITY.md`-style honesty:
 real-AVX-512 hardware for the v4-positive cell, and a multi-host mesh run (the suite proves a 3-node
 mesh on one host).
+
+**New here?** [`docs/GUIDE.md`](docs/GUIDE.md) is the walkthrough — install to clustering to
+troubleshooting, including the nuances that are hard to infer from a reference doc.
 
 ## Quick start
 
@@ -110,6 +118,10 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `docs/USAGE.md` | client SDK + CLI guide (subscribe/publish/request/reconnect semantics) | ✅ M6 |
 | `docs/MESSAGING.md` | Bellows.Messaging plan: typed bus + `[Message]` source-gen over the raw client (P0–P4 ✅, CI legs live) | ✅ M10 |
 | `docs/CLUSTERING.md` | M9 plan + record: route wire (RSUB/RUNSUB), link ownership, interest/forwarding semantics, measurements, **named gaps** | ✅ M9 |
+| `docs/GUIDE.md` | **The user guide** — install/Docker/build, subjects & semantics, every CLI verb and exit code, client SDK nuances, `/varz` decoded, mesh, NATS bridge, limits, symptom-first troubleshooting | ✅ post-1.0 |
+| `Dockerfile` + `docker-compose.yml` | NativeAOT image (91 MB, non-root, `bell ping` healthcheck, no runtime installed) + a three-node mesh stack | ✅ post-1.0 |
+| `scripts/natscli-check.sh` | Third-party conformance: real natscli/nats.go against the bridge (muxed inboxes, queue split, interop both directions) | ✅ post-1.0 |
+| `scripts/docker-check.sh` / `scripts/docker-mesh-check.sh` | Container acceptance: both protocols across the boundary, health, drain rc=0, cross-node cross-protocol delivery, heal after restart | ✅ post-1.0 |
 | `scripts/mesh-check.sh` | 3 real `bell serve` processes: links form 2/2/2, cross-node delivery exact, SIGKILL a node → survivor 200/200 → mesh heals → drains rc=0 | ✅ M9 |
 | `docs/MEMORY-MODEL.md` | app-level fence tables: every cross-thread edge, both engines (M6 review) | ✅ M6 |
 | `docs/PORTABILITY.md` | M8: measured CPU floors per cell, masked-CPU proof the SIMD ladder falls back, refusal semantics, **named untested gaps** | ✅ M8 |

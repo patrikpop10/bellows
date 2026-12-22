@@ -159,6 +159,26 @@ jobs:
           kill -TERM $SPID
           pkill -x Bellows.Cli || true
 
+  # post-1.0: the container story is a product surface, so the image has to build and actually serve
+  # both protocols in CI — not just on a dev box with a warm layer cache. The acceptance script starts
+  # the image, drives BWP and NATS text clients at it from the HOST, asserts non-root + healthcheck,
+  # and requires a SIGTERM exit code of 0 under PID 1.
+  docker-image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Build image
+        run: docker build --platform linux/amd64 -t bellows:ci --build-arg VERSION=0.0.0-ci --build-arg REVISION=${GITHUB_SHA:0:7} .
+      - name: Build the CLI (it is the second endpoint of every interop check)
+        run: dotnet build tools/Bellows.Cli -c Release
+      - name: Container acceptance
+        run: bash scripts/docker-check.sh
+        env:
+          IMG: bellows:ci
+
   # M6 stress: bounded at CI sizes (full 10k churn + 80M fuzz run on the dev box; here the
   # faster legs keep the gate executable per-PR).
   stress:
