@@ -230,14 +230,18 @@ reply on svc.echo: ping (1.4ms)
 $ bell ping
 pong in 2.3ms
 
-$ bell bench --msgs 200000 --size 256 --pub-conns 4 --sub-conns 16
-bench: 200000 msgs x 256B, fan-out x16 (cross-connection router)
-  wall            : 1302 ms (39,469,000 delivery/s)
-  publish-side    : 71 ms (2,816,901 msg/s offered)
-  latency p50     : 0.117 ms
-  latency p99     : 1.044 ms
-  latency max     : 6.881 ms
+$ bell bench --msgs 100000 --size 256 --pub-conns 4 --sub-conns 8
+bench: 100000 msgs x 256B, fan-out x8 (cross-connection router)
+  wall            : 642 ms (1,246,106 delivery/s)
+  publish-side    : 642 ms (155,763 msg/s offered)
+  latency p50     : 4.120 ms
+  latency p99     : 21.748 ms
+  latency max     : 27.815 ms
   conservation    : exact
+
+(Real output from this repo's dev box, small cell — BENCHMARKS.md has the measured matrix and the
+gnatsd comparison; the `conservation: exact` line is the one to care about, since a bench that is fast
+but loses messages is not a bench, it is a bug report.)
 ```
 
 **Exit codes, complete** (this is what makes them usable in scripts):
