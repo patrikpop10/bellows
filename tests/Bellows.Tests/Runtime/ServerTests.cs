@@ -74,7 +74,7 @@ public class ServerTests
             Assert.Equal("_INBOX.x", msg.ReplyTo);
             // ADVISORY counter (B15): on the reactor EnqueueRemote flushes inline, so the wire
             // can beat the increment by a hair — converge, don't snapshot
-            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.Delivered) >= 1),
+            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.Delivered) >= 1, "server Delivered never moved"),
                 "Delivered counter never caught up");
         }
     }
@@ -113,7 +113,7 @@ public class ServerTests
             int hits = 0;
             uint sid = client.Subscribe("tail.subj", _ => Interlocked.Increment(ref hits));
             client.Publish("tail.subj");
-            Assert.True(await WaitUntil(() => Volatile.Read(ref hits) == 1), "first delivery never arrived");
+            Assert.True(await WaitUntil(() => Volatile.Read(ref hits) == 1, "first delivery never arrived"), "first delivery never arrived");
             client.Unsubscribe(sid);
             client.Publish("tail.subj");
             await Task.Delay(150);
@@ -174,7 +174,7 @@ public class ServerTests
             var client = await ConnectAsync(server);
             Assert.Equal(1, Volatile.Read(ref server.Stats.ActiveConnections));
             await client.DisposeAsync();
-            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.ActiveConnections) == 0),
+            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.ActiveConnections) == 0, "connections never closed"),
                 "server connection did not retire after client close");
         }
     }
@@ -209,7 +209,7 @@ public class ServerTests
                 Assert.NotNull(m.ReplyTo); // the v0 rule: reply ref travels inline, echoed by DELIVER
                 responder.Publish(m.ReplyTo!, m.Payload);
             });
-            Assert.True(await WaitUntil(() => server.HasMatchingSubscriptions("svc.echo"), 2000),
+            Assert.True(await WaitUntil(() => server.HasMatchingSubscriptions("svc.echo"), "svc.echo sub never registered", 2000),
                 "responder subscription never visible to the router");
 
             await using var requester = await ConnectAsync(server);
@@ -239,14 +239,14 @@ public class ServerTests
             // merely late (M4: reactor inline-writev flaked this at ~20%). Deterministic shape:
             // flood_bytes (8 MiB) ≫ kernel socket buffers + ring + budget combined.
             sub.Subscribe("slow.test", _ => { Interlocked.Increment(ref got); Thread.Sleep(50); });
-            Assert.True(await WaitUntil(() => server.HasMatchingSubscriptions("slow.test"), 2000),
+            Assert.True(await WaitUntil(() => server.HasMatchingSubscriptions("slow.test"), "slow.test sub never registered", 2000),
                 "sub registration never visible to the router");
 
             var payload = new byte[4096];
             for (int i = 0; i < 2_000; i++) // ≫ ring(16): saturation guaranteed once buffers fill
                 pub.Publish("slow.test", payload);
 
-            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.SlowConsumerCloses) >= 1, 3000),
+            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.SlowConsumerCloses) >= 1, "slow consumer never closed (B10)", 3000),
                 "ring saturation did not trigger a slow-consumer close");
             // deliveries stop being accepted the moment the policy fires:
             int settled = Volatile.Read(ref got);
@@ -257,7 +257,7 @@ public class ServerTests
             // (starved CI runners stretch that past seconds). Assert the leak claim where it lives.
             await sub.DisposeAsync();
             await pub.DisposeAsync();
-            Assert.True(await WaitUntil(() => server.Pool.Outstanding == 0, 5000),
+            Assert.True(await WaitUntil(() => server.Pool.Outstanding == 0, "pool debt never drained", 5000),
                 $"pool debt after slow-consumer teardown: {server.Pool.Outstanding}");
         }
     }
@@ -297,11 +297,18 @@ public class ServerTests
             $"native block leak: {blocksBefore} -> {NativeBlock.LiveBlocks}");
     }
 
-    private static async Task<bool> WaitUntil(Func<bool> condition, int timeoutMs = 3000)
+    // Named on pain of compilation (M8): every convergence gate states what it waits for. This
+    // helper used to RETURN false, and several call sites awaited it without asserting — a timed-out
+    // gate was therefore a silent skip whose failure surfaced later, somewhere else. Throwing with
+    // the name makes both the bare awaits and the Assert.True wrappers attribute correctly on a
+    // contended shared runner (the isa-matrix TailUnsub lesson, DESIGN §24).
+    private static async Task<bool> WaitUntil(Func<bool> condition, string what, int timeoutMs = 3000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;
         while (!condition() && Environment.TickCount64 < deadline)
             await Task.Delay(20);
-        return condition();
+        if (!condition())
+            throw new TimeoutException($"condition not met in {timeoutMs} ms: {what}");
+        return true;
     }
 }

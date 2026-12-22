@@ -67,10 +67,10 @@ public class OpsTests
             await using (var c = await ConnectAsync(server))
             {
                 c.Subscribe("varz.probe", _ => { });
-                await WaitUntil(() => server.HasMatchingSubscriptions("varz.probe"));
+                await WaitUntil(() => server.HasMatchingSubscriptions("varz.probe"), "varz probe sub never registered");
                 c.Publish("varz.probe", "hi"u8);
                 c.Flush();
-                await WaitUntil(() => Volatile.Read(ref server.Stats.Delivered) >= 1);
+                await WaitUntil(() => Volatile.Read(ref server.Stats.Delivered) >= 1, "varz Delivered never moved");
 
                 (int status, string body, string type) = await HttpGetAsync(server.OpsHttpPort, "/varz");
                 Assert.Equal(200, status);
@@ -151,12 +151,12 @@ public class OpsTests
             var client = await ConnectAsync(server);
             int got = 0;
             client.Subscribe("drain.test", _ => Interlocked.Increment(ref got));
-            await WaitUntil(() => server.HasMatchingSubscriptions("drain.test"));
+            await WaitUntil(() => server.HasMatchingSubscriptions("drain.test"), "drain.test sub never registered");
             for (int i = 0; i < 50; i++) client.Publish("drain.test", payload: new byte[64]);
             client.Flush();
             // "backlog first" means what the SERVER has accepted: PUBs still in the client's
             // socket write path or the server's parse stage are not yet deliveries to preserve
-            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.Delivered) >= 50, 3000),
+            Assert.True(await WaitUntil(() => Volatile.Read(ref server.Stats.Delivered) >= 50, "server Delivered never reached 50", 3000),
                 "fan-out never reached the delivery rings");
             // drain: backlog first, CLOSE(Shutdown) after — budget generous
             await server.DrainAsync(TimeSpan.FromSeconds(5));
@@ -164,7 +164,7 @@ public class OpsTests
             // socket backlog to chew through when DrainAsync returns. Convergence, not sleep
             // (same lesson as §22's churn quiesce, one layer higher — the ORDER guarantee is
             // that no message arrives AFTER the close; counts must settle at 50, never 51).
-            Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 50, 3000),
+            Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 50, "client never received 50 before drain", 3000),
                 $"drain lost deliveries: only {got}/50 reached the client");
             Assert.Equal(50, Volatile.Read(ref got));
             await Task.Delay(300); // settle window: nothing may arrive after the CLOSE
@@ -212,13 +212,13 @@ public class OpsTests
         {
             int got = 0;
             client.Subscribe("recon.flow", _ => Interlocked.Increment(ref got));
-            await WaitUntil(() => serverA.HasMatchingSubscriptions("recon.flow"));
+            await WaitUntil(() => serverA.HasMatchingSubscriptions("recon.flow"), "reconnect: flow sub never registered");
             await using (var pub = await BellowsClient.ConnectAsync(new IPEndPoint(IPAddress.Loopback, port), new ClientOptions()))
             {
                 pub.Publish("recon.flow", new byte[8]);
                 pub.Flush();
             }
-            await WaitUntil(() => Volatile.Read(ref got) == 1);
+            await WaitUntil(() => Volatile.Read(ref got) == 1, "post-reconnect replay message never arrived");
 
             // server A goes away — client must notice and start retrying
             await serverA.StopAsync();
@@ -263,11 +263,15 @@ public class OpsTests
         }
     }
 
-    private static async Task<bool> WaitUntil(Func<bool> condition, int timeoutMs = 3000)
+    // Named on pain of compilation (M8): see ServerTests' helper for the rationale — a gate that
+    // returns false is a gate someone will await and ignore.
+    private static async Task<bool> WaitUntil(Func<bool> condition, string what, int timeoutMs = 3000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;
         while (!condition() && Environment.TickCount64 < deadline)
             await Task.Delay(20);
-        return condition();
+        if (!condition())
+            throw new TimeoutException($"condition not met in {timeoutMs} ms: {what}");
+        return true;
     }
 }

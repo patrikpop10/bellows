@@ -44,7 +44,7 @@ public class RouterTests
         {
             var got = new TaskCompletionSource<BellowsMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
             clients[1].Subscribe("news.sports", m => got.TrySetResult(m));
-            await WaitUntil(() => server.HasMatchingSubscriptions("news.sports"), 2000);
+            await WaitUntil(() => server.HasMatchingSubscriptions("news.sports"), "sports sub never visible", 2000);
             clients[0].Publish("news.sports", "game on"u8);
             var msg = await got.Task.WaitAsync(Patience);
             Assert.Equal("news.sports", msg.Subject);
@@ -79,7 +79,7 @@ public class RouterTests
             bool hit = false;
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             clients[1].Subscribe(subscribeSubject, _ => { hit = true; tcs.TrySetResult(); });
-            await WaitUntil(() => server.HasMatchingSubscriptions(subscribeSubject), 2000); // precise: no SUB ack on the wire
+            await WaitUntil(() => server.HasMatchingSubscriptions(subscribeSubject), "subscribe target never registered", 2000); // precise: no SUB ack on the wire
             clients[0].Publish(publishSubject, "x"u8);
 
             if (shouldMatch)
@@ -124,7 +124,7 @@ public class RouterTests
             // COUNT gate, not HasMatching: all members' SUBs must be in the snapshot before the
             // flood — HasMatching goes true on the FIRST member, letting RR starve late joiners
             // (M6 Windows CI: "queue member starved: 0")
-            await WaitUntil(() => server.LiveSubscriptions >= members, 2000);
+            await WaitUntil(() => server.LiveSubscriptions >= members, "queue members never all registered", 2000);
 
             for (int i = 0; i < total; i++)
             {
@@ -156,7 +156,7 @@ public class RouterTests
         {
             int got = 0;
             uint sid = clients[1].Subscribe("tail.topic2", _ => Interlocked.Increment(ref got));
-            await WaitUntil(() => server.HasMatchingSubscriptions("tail.topic2"), 5000);
+            await WaitUntil(() => server.HasMatchingSubscriptions("tail.topic2"), "tail sub never visible before UNSUB", 5000);
             clients[1].Unsubscribe(sid, maxMsgs: 2);
             for (int i = 0; i < 5; i++)
                 clients[0].Publish("tail.topic2");
@@ -166,9 +166,9 @@ public class RouterTests
             // assert (got==2 under a 250 ms sleep) raced the sessions and flaked on loaded runners.
             // Note the observation order: retirement is SERVER state, got is CLIENT-side pump lag —
             // never snapshot before the in-flight tail deliveries have landed.
-            Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 2, 10_000),
+            Assert.True(await WaitUntil(() => Volatile.Read(ref got) >= 2, "tail deliveries (>=2) never landed", 10_000),
                 "tail delivered nothing — maxMsgs deliveries never arrived");
-            Assert.True(await WaitUntil(() => !server.HasMatchingSubscriptions("tail.topic2"), 10_000),
+            Assert.True(await WaitUntil(() => !server.HasMatchingSubscriptions("tail.topic2"), "tail-unsub never retired", 10_000),
                 "tail-unsub subscription never retired");
             await Task.Delay(200); // drain margin: frames already on the socket at retirement
             int settled = Volatile.Read(ref got);
@@ -258,7 +258,7 @@ public class RouterTests
                 // subject, so that probe goes true before the '>' SUB lands, and the round
                 // fans out 2/3 forever after (M6 CI: off-by-one + 8s deadline storms)
                 int liveTarget = wild ? 3 : 2;
-                await WaitUntil(() => server.LiveSubscriptions >= liveTarget, 4000);
+                await WaitUntil(() => server.LiveSubscriptions >= liveTarget, "churn round: live subs never reached target", 4000);
 
                 clients[0].Publish($"churn.{r}.a", new byte[32]);
                 expected += wild ? 3 : 2;
@@ -272,7 +272,7 @@ public class RouterTests
                 if (wild)
                     clients[1].Unsubscribe(s2);
                 // drain the count to a known baseline: stale subs inflate the next round's gate
-                await WaitUntil(() => server.LiveSubscriptions == 0, 4000);
+                await WaitUntil(() => server.LiveSubscriptions == 0, "churn: subscriptions never drained to zero", 4000);
             }
             // last round's straggler may still be in flight on a starved runner — converge
             // BEFORE the exactness check; the <= expected invariant already guards duplicates
@@ -280,7 +280,7 @@ public class RouterTests
             while (Volatile.Read(ref got) < expected && Environment.TickCount64 < exactDeadline)
                 await Task.Delay(5);
             Assert.Equal(expected, Volatile.Read(ref got)); // exact conservation across churn
-            await WaitUntil(() => !server.HasMatchingSubscriptions($"churn.{rounds - 1}.a"), 5000);
+            await WaitUntil(() => !server.HasMatchingSubscriptions($"churn.{rounds - 1}.a"), "last churn round never retired", 5000);
         }
         finally
         {
@@ -301,7 +301,7 @@ public class RouterTests
             clients[2].Subscribe("metrics.cpu", _ => { counts[1]++; check(); });
             // both subscriptions must be live before publishing (count gate — the two subs are
             // different patterns; HasMatching on one subject could pass with the other missing)
-            Assert.True(await WaitUntil(() => server.LiveSubscriptions >= 2, 2000), "fan-out subs never both registered");
+            Assert.True(await WaitUntil(() => server.LiveSubscriptions >= 2, "fan-out subs never both registered", 2000), "fan-out subs never both registered");
             for (int i = 0; i < total; i++)
                 clients[0].Publish(i % 2 == 0 ? "metrics.cpu" : "metrics.mem");
             await both.Task.WaitAsync(Patience);
@@ -320,13 +320,17 @@ public class RouterTests
         }
     }
 
-    private static async Task<bool> WaitUntil(Func<bool> condition, int timeoutMs = 2000)
+    // Every convergence gate must be NAMED, and the name must survive the failure. Call sites used
+    // to pass their description to Assert.True — which never runs, because this helper THROWS on
+    // timeout: the human-readable intent was dead code exactly when it was needed (an isa-matrix
+    // TailUnsub timeout cost a source read to attribute at all, M8). Same lesson as AotSmoke §24.
+    private static async Task<bool> WaitUntil(Func<bool> condition, string what, int timeoutMs = 2000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;
         while (!condition() && Environment.TickCount64 < deadline)
             await Task.Delay(5);
         if (!condition())
-            throw new TimeoutException("condition not met in time");
-        return condition();
+            throw new TimeoutException($"condition not met in {timeoutMs} ms: {what}");
+        return true;
     }
 }

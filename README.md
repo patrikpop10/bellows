@@ -12,10 +12,10 @@ construction, single native binary, no runtime install.
 **Status:** M7 ✅ — `v0.1.0` ships on GitHub Releases: NativeAOT binaries for linux-x64,
 **linux-arm64**, win-x64 (~1.5 MB archives), SHA-256 `checksums.txt`, version stamped in-binary
 (`bell --version`, now reporting the real host mode) — CI downloads its own published assets and runs
-them as the gate. M8 🚧 — the ISA ladder is built and **executed** at every x86-64 baseline on real
-and qemu-masked CPUs (43 cells green locally, 58/58 AotSmoke per RUN cell, zero SIGILL, refusals
-verified by message not just exit code; `docs/PORTABILITY.md`), CI leg wired but not yet observed
-green on the remote. M6 🚧 — hardening is otherwise done (10 k-conn churn ✅, 80 M-iter fuzz ✅,
+them as the gate. M8 ✅ — the ISA ladder is built and **executed** at every x86-64 baseline on real
+and CPUID-verified qemu-masked CPUs (43/43 cells green, 58/58 AotSmoke per RUN cell, zero SIGILL,
+refusals verified by message not just exit code; `docs/PORTABILITY.md`), and the new
+`portability-matrix` CI leg is green on main. M6 🚧 — hardening is otherwise done (10 k-conn churn ✅, 80 M-iter fuzz ✅,
 wire-abuse ✅, memory-model review ✅, ISA-masked CI matrix ✅) but its final 12-h soak gate is
 **still open**: the run started 2026-12-22 00:05 on artifact `0.1.4+23b84c2` ended at 01:22 when the
 machine powered off (77 min, 169 telemetry rows — no drain/completion marker in
@@ -25,8 +25,8 @@ machine powered off (77 min, 169 telemetry rows — no drain/completion marker i
 working, not a leak) — while RSS floors crept 36.9→46.9 MB across cycles, the same unexplained creep
 the handover flagged. Suite 137 + 48 messaging, green ×3; benchmarks in `docs/BENCHMARKS.md`
 (best cell 3.85 M deliveries/s exact, gnatsd measured).
-Next: M8 close on CI + the 12-h soak, then M9 clustering (route mesh + heartbeat liveness) —
-DESIGN.md §7/§15.
+Next: M9 clustering (route mesh + heartbeat liveness, DESIGN §15); M6's 12-h soak gate remains the
+only open hardening item (needs an uninterrupted powered window).
 
 ## Quick start
 
@@ -100,8 +100,8 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `docs/USAGE.md` | client SDK + CLI guide (subscribe/publish/request/reconnect semantics) | ✅ M6 |
 | `docs/MESSAGING.md` | Bellows.Messaging plan: typed bus + `[Message]` source-gen over the raw client (P0–P4 ✅, CI legs live) | ✅ M10 |
 | `docs/MEMORY-MODEL.md` | app-level fence tables: every cross-thread edge, both engines (M6 review) | ✅ M6 |
-| `docs/PORTABILITY.md` | M8: measured CPU floors per cell, masked-CPU proof the SIMD ladder falls back, refusal semantics, **named untested gaps** | 🚧 local ✅ / CI pending |
-| `scripts/portability-matrix.sh` | the M8 harness — builds every x86-64 baseline, RUN-or-REFUSE on real + qemu-masked CPUs (43 cells) | 🚧 M8 |
+| `docs/PORTABILITY.md` | M8: measured CPU floors per cell, masked-CPU proof the SIMD ladder falls back, refusal semantics, **named untested gaps** | ✅ M8 |
+| `scripts/portability-matrix.sh` | the M8 harness — builds every x86-64 baseline, RUN-or-REFUSE on real + qemu-masked CPUs (43 cells, CI-gated) | ✅ M8 |
 
 ## Roadmap (docs/DESIGN.md §7)
 
@@ -115,7 +115,7 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | ~~M5~~ ✅ | Ops: `/varz`+`/healthz`, latency histograms, graceful drain, client auto-reconnect, systemd docs — 12-h soak scheduled as M6 entry |
 | M6 🚧 | Hardening: fuzz soak (80 M ✅), 10 k-conn churn ✅, wire abuse ✅, memory-model review ✅, JIT↔AOT interop ✅ — **12-h soak gate still open**: the run started 2026-12-22 00:05 on the release artifact (`0.1.4+23b84c2`) ended at 01:22 when the machine powered off, 77 min / 169 rows, no drain marker (`soak-artifacts/`). Partial evidence is clean where it is measurable (`pool_outstanding=0` every row, `delivered==publishes`, zero slow/perr, `native_live_blocks` sawtooth with a stable ~615–650 floor), RSS floor still creeping 36.9→46.9 MB. Harness is repo-resident (`scripts/soak.sh`, artifacts in `soak-artifacts/`) after the first run's evidence died in a `/tmp` wipe; gate = RSS slope + drain exit 0 |
 | ~~M7~~ ✅ | Releases: tag → AOT binaries ×3 platforms + checksums, CI verifies its own published assets; repo public since Dec-18; `bell --version` stamped — v0.1.0 live |
-| M8 🚧 | Portability: AOT across machines — x86-64 baseline ladder (default/ship = **v2**, plus v2/v3/v4) built **and run** on real + qemu-masked CPUs, refusal semantics measured, `docs/PORTABILITY.md` + `scripts/portability-matrix.sh` + CI `portability-matrix` leg. Local gates green 43/43 cells; open: CI leg observed green, v4-positive cell needs real AVX-512 silicon (named gap) |
+| ~~M8~~ ✅ | Portability: x86-64 baseline ladder (shipped floor = **v2 / SSE4.2+POPCNT**, measured) built **and run** on real + CPUID-verified qemu-masked CPUs — 43/43 cells green, zero SIGILL, CI leg `portability-matrix` green on main; `docs/PORTABILITY.md` names the gaps that need hardware (v4-positive, pre-2008 box) |
 | M9 | Clustering: NATS-style route mesh — `CAP_ROUTE`, subscription announcements, origin-slot loop filter, route heartbeat PING/PONG + reconnect-and-re-announce (M5 replay state machine, server-grade), mesh-wide queue groups |
 
 Not on the roadmap: persistence/queues (JetStream-style), TLS, NATS wire-compat (post-1.0 optional
