@@ -76,11 +76,13 @@ At-most-once like everything else: timeout means "no answer seen", not "not proc
 
 ```bash
 bell serve  [--port 4222] [--token T] [--id NAME] [--max-payload N]
-            [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N]
+            [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N] [--auth-ms N] [--f]
+            [--routes h1:p1,h2:p2] [--route-port N] [--route-token T] [--nats-port N]
+            [--ws-port N] [--ws-path /bwp] [--ws-origins o1,o2]
 bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]
-bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port]
-bell req    SUBJECT [MESSAGE] [--url host:port]
-bell ping   [--url host:port]
+bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port] [--token T]
+bell req    SUBJECT [MESSAGE] [--url host:port] [--token T]
+bell ping   [--url host:port] [--token T]
 bell bench  [--msgs N] [--size N] [--embedded] [--url host:port]
             [--engine bcl|epoll] [--workers N] [--pin]
             [--pub-conns N] [--sub-conns N] [--sub-conns 0 = ingest-only]
@@ -89,7 +91,13 @@ bell update [--check] [--to TAG]
 ```
 
 Notes:
-- Every `serve` flag has a `BELLOWS_*` env fallback (see `docs/OPS.md` §1).
+- Every `serve` flag has a `BELLOWS_*` env fallback (see `docs/OPS.md` §1 and `docs/GUIDE.md` §5).
+- `--ws-port N` (`BELLOWS_WS_PORT`, default `-1` off) opens the native **WebSocket listener** on its own port
+  for browser and WebSocket BWP clients (`ws://host:N/bwp` by default; `--ws-path` overrides path, `--ws-origins`
+  sets an optional Origin allowlist). Shares auth (`--token` via `START.token`), subjects, queue groups, limits
+  and the mesh with TCP clients — see **§7** below. `--nats-port` (`BELLOWS_NATS_PORT`, default `-1` off) opens
+  the NATS text-protocol bridge for `nats.go`/natscli clients. CLI verbs `sub`/`pub`/`req`/`ping`/`bench`
+  themselves connect over **TCP** BWP (`--url host:port`).
 - SIGINT/SIGTERM → graceful drain: backlog delivered, `CLOSE(Shutdown)`, exit 0.
 - `bell sub` fails fast: when the connection dies (drain, crash, network loss) it prints
   `connection lost: <reason>` and exits nonzero — watchers/CI steps never hang on a dead broker.
@@ -115,6 +123,18 @@ Health `/healthz`, metrics `/varz`, systemd, memory bounds, slow-consumer tuning
 **`docs/OPS.md`**. Protocol spec: `docs/PROTOCOL.md`. Benchmarks: `docs/BENCHMARKS.md`.
 Threading/fence rules for contributors: **`docs/MEMORY-MODEL.md`**.
 
+WebSocket `/varz` fields: `ws_port` (`0` when lane off) and `ws_clients` (attached WebSocket sessions) are
+appended after `max_pending_bytes`; `active_connections` keeps its historical TCP BWP client meaning, so add
+`ws_clients` (and `nats_clients` for bridge clients) if you want total attached front-door sessions.
+
+WebSocket acceptance scripts (use isolated ports/TMPDIR; safe alongside a running server):
+- `bash scripts/ws-check.sh` — runs against JIT `bell` from `dotnet build`; `BELL_BIN=/path/to/bell` tests a
+  NativeAOT binary. Checks `/varz` fields, cross TCP↔WS delivery, queue groups, auth, and `SIGTERM` drain `rc=0`.
+- `IMG=bellows:local bash scripts/docker-ws-check.sh` — container WS+TCP acceptance from the host (ops port
+  intentionally **not** published — `OpsServer` is loopback-only inside containers by design).
+- `dotnet run --project tools/Bellows.Stress -c Release -- wschurn --conns 300 --cycles 6` (`--engine epoll` on
+  Linux) — WebSocket lifecycle churn with pool/native-block leak canaries.
+
 ## 4. Embedding the server (tests, exotic hosts)
 
 `ServerConfig` also exposes `WsPort` (`-1` off by default, `0` ephemeral), `WsPath` (default `"/bwp"`),
@@ -130,9 +150,10 @@ var server = new Server(new ServerConfig
     OpsPort = 0,                          // ephemeral /varz+/healthz; -1 = off
     MaxPayload = 16 * 1024,               // per-conn ring sizing driver (OPS.md §4 formula)
     MaxPendingMsgs = 4_096,
+    WsPort = 0,                           // optional native WebSocket lane (0 = ephemeral, -1 = off by default)
 });
 await server.StartAsync(new IPEndPoint(IPAddress.Loopback, 0));
-// ... server.Port / server.OpsHttpPort now bound ...
+// ... server.Port / server.OpsHttpPort / server.WsEndpoint now bound (WS URL: ws://127.0.0.1:<WsEndpoint>/bwp) ...
 await server.DrainAsync(TimeSpan.FromSeconds(5));   // graceful; StopAsync() for hard stop
 ```
 
@@ -229,3 +250,158 @@ w2.Subscribe("jobs.>", OnJob, queue: "workers");   // same group, different node
 
 Server-side setup, link ownership, and `/varz` route fields: `docs/OPS.md §8`. Design, decisions, and
 measurements: `docs/CLUSTERING.md`.
+## 7. WebSocket and browser clients (v0.2.0)
+
+`bell` **0.2.0** can terminate RFC 6455 WebSocket directly on a dedicated port (`--ws-port`) and run **the
+exact same `Conn` BWP session class** over it. There is no JSON proxy protocol and no Node relay required —
+browsers running [`bellows-ts`](https://github.com/patrikpop10/bellows-ts) **0.2.0** send and receive ordinary
+BWP binary frames inside WebSocket **Binary** messages.
+
+### Getting a `bell` with `--ws-port` (release `v0.2.0`)
+
+`install.sh` installs the latest GitHub release by default — currently **`v0.2.0`** — and `bell update` from an
+older release upgrades to it (asset naming and `checksums.txt` format unchanged):
+
+```bash
+# One-line install (defaults to GitHub releases/latest = v0.2.0 today):
+curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install.sh | bash
+# Or pin explicitly:
+curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install.sh | bash -s -- --version v0.2.0
+bell --version    # bell 0.2.0+<commit> (linux-x64, aot)
+
+# Or download release assets manually (linux-x64, linux-arm64 .tar.gz; win-x64 .zip) + checksums.txt:
+gh release download v0.2.0 -R patrikpop10/bellows -p 'bell-*' -p 'checksums.txt'
+sha256sum -c checksums.txt --ignore-missing
+```
+
+From a clone: `dotnet publish tools/Bellows.Cli -c Release -r linux-x64` → single NativeAOT binary linking only
+`libc`/`libm` (size ~8.05 MB uncompressed, ~3.8 MB `.tar.gz`). `ServerConfig.WsPort` works identically when
+embedding `Bellows.Runtime` (§4).
+
+### Server configuration for WebSocket
+
+| flag | env / `ServerConfig` | default | notes |
+|---|---|---|---|
+| `--ws-port N` | `BELLOWS_WS_PORT` / `WsPort` | `-1` (off) | WebSocket listener port; `0` = ephemeral (tests/embedded). Never shares TCP `4222`. |
+| `--ws-path P` | `BELLOWS_WS_PATH` / `WsPath` | `/bwp` | HTTP Upgrade request path (query strings ignored). Must start with `/`. |
+| `--ws-origins o1,o2` | `BELLOWS_WS_ORIGINS` / `WsAllowedOrigins` | empty = any | Comma-separated exact `Origin` allowlist; mismatched/missing `Origin` refused `403` when set. |
+| (embedded only) | `WsSendTimeoutMs` | `5000` | Per-send budget on a stalled WebSocket peer before aborting it. |
+
+Conventional local port layout: `4222` TCP BWP, `4223` route mesh, `4224` NATS bridge, **`4225` WebSocket**
+(all secondary lanes opt-in; WebSocket and NATS ports are separate sockets so "HELLO is the first BWP frame"
+never has to port-sniff).
+
+### Browser client (`bellows-ts` 0.2.0)
+
+Install options for `bellows-ts` (zero runtime dependencies; ESM):
+- From GitHub as a git dependency: `npm install github:patrikpop10/bellows-ts` — `prepare` builds `dist`.
+  **npm 12 script gating:** recent npm versions block install/`prepare` scripts unless allowed (`allowScripts`
+  prompt/config); if `prepare` was skipped, either approve the package's script or use the clone/tarball route.
+- From a clone or packed tarball (most explicit/reproducible):
+  `git clone https://github.com/patrikpop10/bellows-ts && cd bellows-ts && npm install && npm run build && npm pack`
+  → `npm install /path/to/bellows-ts-0.2.0.tgz` in your app.
+
+Browser code (bundled with Vite/webpack — `package.json` `exports` `browser` condition selects `browser.js`):
+
+```ts
+import { BellowsClient } from 'bellows-ts';
+
+// 1. Connect (native browser WebSocket; subprotocol 'bwp' is offered by default and optional on server).
+//    Bare ws://host:port with no path defaults to /bwp; explicit paths are kept verbatim.
+const browser = await BellowsClient.connect('ws://127.0.0.1:4225/bwp', {
+  token: 'my-token',        // goes in BWP START.token — browsers cannot set custom WS HTTP headers
+  autoReconnect: true,      // opt-in (default false = 0.1.x loud close behaviour)
+  heartbeat: true,          // client-driven PING/PONG dead-server detection (default true after WELCOME)
+});
+
+// 2. Subscribe / publish (payloads are Uint8Array; TextEncoder/TextDecoder for UTF-8 text)
+const sub = browser.subscribe('orders.>', (msg) => {
+  console.log(msg.subject, msg.replyTo, new TextDecoder().decode(msg.payload));
+}, { queue: 'workers' });   // queue groups work identically over WS and across mesh
+
+browser.publish('orders.created', new TextEncoder().encode('order-1'));
+const answer = await browser.request('svc.echo', new TextEncoder().encode('ping'), 5_000);
+
+// 3. Close (sends BWP CLOSE(NORMAL), then WebSocket close; flushed before WS close)
+sub.unsubscribe();
+await browser.close();
+```
+
+Behind an HTTPS reverse proxy on the same origin (`wss://your.domain/bwp` forwarded to `ws://127.0.0.1:4225/bwp`):
+use `await BellowsClient.connect('/bwp', { token, autoReconnect: true })` — relative paths resolve against
+`location.href` and map `https:` → `wss:`.
+
+Node 20 note: global `WebSocket` is built in from Node **22.4** (and Bun). On Node **20**, pass
+`webSocketFactory: (url, protocols) => new (require('ws'))(url, protocols)` from the `ws` package (or use TCP
+transport on Node which works without any options via `(host, port)`).
+
+### What is identical to TCP vs what differs on WebSocket
+
+Identical on broker (`Conn` reused unchanged):
+- `HELLO` is the first BWP frame after handshake completes; `START` (with `token`, `user`/`password`, `clientId`)
+  within `HELLO.authTimeoutMs` → `WELCOME`; `protocolVersion` stays `1` (`VERSION_MISMATCH` rules unchanged).
+- Per-connection `REG` aliases (immutable binding, separate spaces per direction), wildcard `*`/`>` matching,
+  queue groups (shared between TCP and WS members in the same group — tested splitting 30 jobs 15/15),
+  request/reply inboxes, `maxPayload` (`CLOSE(7)`), `MaxSubscriptions` (`CLOSE(9)`), `AliasMax` (`CLOSE(11)`),
+  `SLOW_CONSUMER` (`CLOSE(8)` sent as a Binary WS message **before** WS close), M9 mesh forwarding (WS rows are
+  ordinary local interest and are retracted on WS disconnect), and `SIGTERM` drain (`CLOSE(1 SHUTDOWN)` after
+  delivery-ring backlog, WS Close + TCP FIN ordered after BWP frames).
+- `/varz` `delivered`, `publishes`, `bytes` and `pool_outstanding` counters all include WS traffic.
+
+Differences / wire rules (full normative text: `docs/PROTOCOL.md` §13):
+- **Transport bytes:** HTTP `101 Switching Protocols` → BWP byte stream carried in WebSocket **Binary** frames.
+  A BWP frame may span multiple WS messages or share one WS message with other BWP frames — receivers MUST feed
+  WS payloads into BWP's stream reassembler (`FrameReader`), never assume 1 BWP frame per WS message. `bell`
+  sends each `Conn` write as one complete Binary message, but clients must not rely on that.
+- **Text WS frames rejected:** opcode text from client closes with WS Close code **`1003`** (`UnsupportedData`),
+  not BWP `CLOSE`. Binary garbage inside WS still gets normal BWP `CLOSE` (`ProtocolViolation`, etc.).
+- **Close handshake:** on close `bell` sends BWP `CLOSE` first, then a WS Close frame (`1000`) followed by TCP FIN
+  (`Socket.Shutdown(Send)` — never `Close(0)` RST). Subprotocol `bwp` is negotiated if offered, omitted if not.
+- **Liveness (`§7`):** `bell` answers client `PING` with `PONG` and (like TCP client lanes) does **not** push
+  interval `PING` to BWP clients. Use `bellows-ts` `heartbeat` (default on) or send your own periodic BWP `PING`
+  and declare the peer dead if `PONG` age exceeds `pingIntervalMs × pingMax`. Side benefit: client heartbeat
+  traffic keeps reverse-proxy idle timeouts from killing quiet WebSocket sessions.
+- **Compression:** `permessage-deflate` is never negotiated — frames travel uncompressed.
+
+### Cross-language interop (C# TCP responder ↔ browser WS caller)
+
+Both speak BWP through the same broker, so they interoperate without adapters:
+
+```csharp
+// .NET service on TCP (bell serve --port 4222 --ws-port 4225 --token my-token):
+await using var svc = await BellowsClient.ConnectAsync(
+    new IPEndPoint(IPAddress.Loopback, 4222),
+    new ClientOptions { Token = "my-token", AutoReconnect = true });
+svc.Subscribe("svc.echo", m => svc.Publish(m.ReplyTo!, m.Payload));
+```
+
+Browser `const answer = await browser.request('svc.echo', new TextEncoder().encode('ping'));` receives
+`"ping"` — and works identically if the responder is another browser or a Node `bellows-ts` client on TCP or WS.
+
+### `wss://` behind nginx / Caddy (production TLS)
+
+`bell` has no native TLS (`SslStream` trim/AOT audit deferred, `docs/DESIGN.md` §12). Terminate TLS at the edge:
+
+```nginx
+location /bwp {
+    proxy_pass http://127.0.0.1:4225;            # --ws-port 4225 and default --ws-path /bwp
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 3600s;                    # avoid nginx default 60s cutting quiet tabs
+    proxy_send_timeout 3600s;
+}
+```
+
+Caddy: `reverse_proxy /bwp 127.0.0.1:4225` (handles Upgrade headers automatically). In Docker publish `4225`
+explicitly (`docker run -p 4222:4222 -p 4225:4225 <image> serve --ws-port 4225`); container healthcheck still
+uses TCP `bell ping` on `4222`.
+
+**Security posture for browser-facing endpoints:** `bell` authenticates connections (`--token`), not individual
+subjects — **anyone who holds `--token` can publish/subscribe any subject on any open listener**. For a public
+browser app either use a dedicated `bell` broker/network segment for browser traffic, set a distinct token, and
+restrict `--ws-origins https://your.app` to stop cross-site browser scripts from connecting without the token.
+`START.token` is sent inside BWP after WS upgrade — safe over `wss://` TLS to your proxy (cleartext only inside
+your proxy-to-broker LAN hop, like TCP `bell` clients). `ops` `/varz` and `/healthz` remain loopback-only and
+unauthenticated (`docs/OPS.md`) — never publish the ops port publicly.

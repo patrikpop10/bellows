@@ -44,7 +44,12 @@ Therefore throughout all milestones:
   - `bellows-ts` (`main`): `ab77add` — `bellows-ts` 0.2.0 (31 files, +4771/-712). Includes the user's previously
     **uncommitted** persistent `'error'` listener fix (now in `src/transports/node-tcp.ts`) and its EPIPE test in
     `tests/integration.test.ts` (which was committed byte-for-byte as it existed in their working tree).
-- Nothing was pushed (`git push` was NOT run or requested). Do not push without asking.
+- UPDATE (after checkpoint): user asked to push changes and bump Bellows version. We committed `f757b21`
+  (`VersionPrefix` `0.1.0` → `0.2.0` and `/varz` version literal `0.2.0`), pushed `bellows` `main` to `f757b21`,
+  pushed annotated tag **`v0.2.0`** (GitHub `release` run `51409691824` succeeded — all 3 RIDs built, published,
+  `verify-assets` green on linux-x64 / linux-arm64 / win-x64, installers verified; `releases/latest` = `v0.2.0`),
+  and pushed `bellows-ts` `main` (`ab77add`). `bellows` `main` CI run `51409686750` completed **success**.
+  User then asked to update README & USAGE docs and push; a `bellows-ts` CI fix commit (below) accompanies those.
 - **Ask the user before any future commits, amends, pushes, or PRs.** Do not run `git reset` / `git checkout --`.
 - Git identity works as `Patrik Pop <ppatrik771@gmail.com>` (verified via `git var GIT_AUTHOR_IDENT`; `git config
   user.name` prints blank but git resolves ident cleanly — do not edit git config).
@@ -245,7 +250,7 @@ Key architecture & contracts (full details in `bellows-ts/README.md`):
 ### `bellows-ts` test layout & how to run locally
 - Offline (`npm test` Vitest, `bun test` Bun, Node 20/22/24/26 compatible — **no `vi.*` APIs used in new tests**):
   `tests/goldens.test.ts` (untouched), `tests/integration.test.ts` (user's +11 EPIPE test, unchanged), plus new
-  `tests/websocket-client.test.ts` (8), `tests/heartbeat.test.ts` (6), `tests/reconnect.test.ts` (11), `tests/wire-regression.test.ts` (6) → **57 total**.
+  `tests/websocket-client.test.ts` (8), `tests/heartbeat.test.ts` (6), `tests/reconnect.test.ts` (11), `tests/wire-regression.test.ts` (6) → **57 total** (**58** after CI-fix regression test).
   Live tests use extension `.live.ts` in `tests-live/` and browser tests use `.pw.mjs` in `e2e/` so neither Vitest's
   `tests/**/*.test.ts` include nor Bun's `*.test.ts`/`*.spec.ts` discovery ever picks them up.
 - Live against real `bell` (spawns own `bell` processes, 7 tests incl. 1,500-request test, `SIGSTOP`/`SIGCONT` heartbeat
@@ -679,3 +684,23 @@ elements use `testId` and `outcome`. Map `{id: name}` and look up `result.attrib
 10. Always clean up test child processes with `afterAll` / `finally` / process-exit kill hooks and assert `ps` has zero
     leftover test servers afterwards (we had one leak from a Vitest hard test timeout — harness now registers children
     in a global map with `process.on('exit')` SIGKILL guard and `cleanupAllSpawned()` in `afterAll`).
+
+---
+
+## 9. Post-push CI fix record (`bellows-ts`)
+
+After pushing `ab77add` to `bellows-ts`, GitHub CI had 2 failing jobs (all other jobs incl. `browser-playwright`
+and `package-compat` passed):
+1. `node20` job: extra `node -e import('bellows-ts')` step relied on `prepare` having built `dist` during
+   `npm install`; npm 12 script gating skipped it. Fixed by running `npm run build` explicitly before import check.
+2. `live-ws` job: all 7 live tests passed, but Vitest failed on 2 `Unhandled Rejection` events
+   (`ConnectionClosedError: transport error: connect ECONNREFUSED ...`) from background reconnect attempts on
+   `c2` in the cross-version test. Root cause: `handleLinkLoss` rejected `this.dialWaiter` (`ready.promise`)
+   while `openSession` was still suspended on `await t.open(...)` before attaching its `ready.promise` consumer.
+   Fix in `client-core.ts`: attach `ready.promise.catch(() => {})` immediately on Deferred creation (original
+   promise still rejects to `await` consumers, prevents spurious `unhandledRejection` in the gap); same guard +
+   `pingWaiters` cleanup on `ping()` write throw. Added offline regression test `early transport error before
+   open() resolves rejects cleanly with ZERO unhandledRejection events` in `tests/reconnect.test.ts`
+   (offline total now **58** — baseline 26 still untouched & passing). Verified locally: 8/8 targeted runs,
+   5/5 full live suite runs with `BELL_BIN` AOT + `OLD_BELL_BIN` released v0.1.4 green, zero leaked processes,
+   Node 20 explicit build + `import('bellows-ts')` check green, `test:package` green.
