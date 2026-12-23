@@ -79,6 +79,20 @@ public sealed class AckRequest
     public ulong Seq { get; set; }
 }
 
+public sealed class PushEnvelope
+{
+    public bool Redelivered { get; set; }
+    public ulong Seq { get; set; }
+    public long TimestampUnixMs { get; set; }
+    public uint Attempts { get; set; }
+    public uint RecordFlags { get; set; }
+    public string Stream { get; set; } = "";
+    public string Consumer { get; set; } = "";
+    public string Subject { get; set; } = "";
+    public string? ReplyTo { get; set; }
+    public byte[] Payload { get; set; } = [];
+}
+
 public static class ControlWire
 {
     public const byte Version = 1;
@@ -426,6 +440,73 @@ public static class ControlWire
         {
             return false;
         }
+    }
+
+    // ------------------------------------------------------------------ push delivery envelope
+    public static byte[] EncodePushEnvelope(PushEnvelope e)
+    {
+        byte[] stream = Encoding.UTF8.GetBytes(e.Stream);
+        byte[] consumer = Encoding.UTF8.GetBytes(e.Consumer);
+        byte[] subject = Encoding.UTF8.GetBytes(e.Subject);
+        byte[] replyTo = e.ReplyTo is null ? [] : Encoding.UTF8.GetBytes(e.ReplyTo);
+        byte[] buf = NewBuf(48 + stream.Length + consumer.Length + subject.Length + replyTo.Length + e.Payload.Length,
+            "push envelope");
+        var w = new W(buf);
+        w.U8(Version);
+        w.U8((byte)(e.Redelivered ? 1 : 0));
+        w.U16(0);
+        w.U64(e.Seq);
+        w.I64(e.TimestampUnixMs);
+        w.U32(e.Attempts);
+        w.U32(e.RecordFlags);
+        w.U32((uint)stream.Length);
+        w.U32((uint)consumer.Length);
+        w.U32((uint)subject.Length);
+        w.U32((uint)replyTo.Length);
+        w.U32((uint)e.Payload.Length);
+        w.Bytes(stream);
+        w.Bytes(consumer);
+        w.Bytes(subject);
+        w.Bytes(replyTo);
+        w.Bytes(e.Payload);
+        return buf;
+    }
+
+    public static PushEnvelope DecodePushEnvelope(ReadOnlySpan<byte> data)
+    {
+        var r = new R(data);
+        byte ver = r.U8();
+        byte flags = r.U8();
+        r.U16();
+        if (ver != Version) throw new InvalidDataException("bad push envelope version");
+        ulong seq = r.U64();
+        long ts = r.I64();
+        uint attempts = r.U32();
+        uint recordFlags = r.U32();
+        int streamLen = r.Len32(256);
+        int consumerLen = r.Len32(256);
+        int subjectLen = r.Len32(1 << 20);
+        int replyLen = r.Len32(1 << 20);
+        int payloadLen = r.Len32(64 << 20);
+        string stream = Encoding.UTF8.GetString(r.Bytes(streamLen));
+        string consumer = Encoding.UTF8.GetString(r.Bytes(consumerLen));
+        string subject = Encoding.UTF8.GetString(r.Bytes(subjectLen));
+        byte[] reply = r.Bytes(replyLen);
+        byte[] payload = r.Bytes(payloadLen);
+        if (!r.AtEnd) throw new InvalidDataException("trailing bytes in push envelope");
+        return new PushEnvelope
+        {
+            Redelivered = (flags & 1) != 0,
+            Seq = seq,
+            TimestampUnixMs = ts,
+            Attempts = attempts,
+            RecordFlags = recordFlags,
+            Stream = stream,
+            Consumer = consumer,
+            Subject = subject,
+            ReplyTo = replyLen == 0 ? null : Encoding.UTF8.GetString(reply),
+            Payload = payload,
+        };
     }
 
     // ------------------------------------------------------------------ muxed-inbox correlation

@@ -167,7 +167,8 @@ public sealed class StreamsClient : IAsyncDisposable
     }
 
     public async ValueTask<CreateConsumerResponse> CreateConsumerAsync(string stream, string name,
-        bool ephemeral = false, string? filterSubject = null, string? start = null, CancellationToken ct = default)
+        bool ephemeral = false, string? filterSubject = null, string? start = null,
+        PushConfigDto? push = null, CancellationToken ct = default)
     {
         ulong id = NextId();
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new CreateConsumerRequest
@@ -179,6 +180,7 @@ public sealed class StreamsClient : IAsyncDisposable
             Ephemeral = ephemeral,
             FilterSubject = filterSubject,
             Start = start,
+            Push = push,
         }, ControlJsonContext.Default.CreateConsumerRequest);
         byte[] raw = await RequestAsync(_options.ApiPrefix + "CONSUMER.CREATE", payload, id, ct).ConfigureAwait(false);
         CreateConsumerResponse? response = JsonSerializer.Deserialize(raw,
@@ -270,7 +272,8 @@ public sealed class StreamsClient : IAsyncDisposable
         return default;
     }
 
-    private void SendAck(string stream, string consumer, ulong seq, bool nack)
+    private void SendAck(string stream, string consumer, ulong seq, bool nack,
+        string? subject = null)
     {
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(StreamsClient));
@@ -282,7 +285,64 @@ public sealed class StreamsClient : IAsyncDisposable
             Consumer = Encoding.UTF8.GetBytes(consumer),
             Seq = seq,
         });
-        _client.Publish(_options.ApiPrefix + "ACK", payload);
+        _client.Publish(subject ?? _options.ApiPrefix + "ACK", payload);
+    }
+
+    public ValueTask<bool> PingAsync(CancellationToken ct = default) => _client.PingAsync(ct);
+
+    /// <summary>Push-consumer helper: subscribes the deliverSubject with the underlying client's
+    /// normal Subscribe (auto-reconnect replays it sid-stably), decodes the binary PushEnvelope and
+    /// invokes <paramref name="handler"/>. Auto-acks after the handler task completes successfully
+    /// and auto-nacks if it throws, publishing to the envelope's replyTo (the fixed ACK subject).</summary>
+    public IDisposable SubscribePush(string deliverSubject, Func<PushEnvelope, Task> handler)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(deliverSubject);
+        ArgumentNullException.ThrowIfNull(handler);
+        uint sid = _client.Subscribe(deliverSubject, msg =>
+        {
+            PushEnvelope env;
+            try
+            {
+                env = ControlWire.DecodePushEnvelope(msg.Payload);
+            }
+            catch (InvalidDataException)
+            {
+                return;
+            }
+            string replySubject = msg.ReplyTo ?? _options.ApiPrefix + "ACK";
+            _ = Task.Run(async () =>
+            {
+                bool ok = false;
+                try
+                {
+                    await handler(env).ConfigureAwait(false);
+                    ok = true;
+                }
+                catch
+                {
+                    ok = false;
+                }
+                try
+                {
+                    SendAck(env.Stream, env.Consumer, env.Seq, nack: !ok, replySubject);
+                }
+                catch
+                {
+                    // link down: broker ingress is at-most-once and server redelivery timer handles it
+                }
+            });
+        });
+        return new PushSubscription(_client, sid);
+    }
+
+    private sealed class PushSubscription(BellowsClient client, uint sid) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { client.Unsubscribe(sid); } catch { /* already closed */ }
+        }
     }
 
     /// <summary>Auto-ack pull iterator: fetches batches via long-poll (never busy-spins), yields

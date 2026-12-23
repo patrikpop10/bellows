@@ -2,11 +2,12 @@
 
 Status: **PLAN — Phase 2 design frozen 2026-12-23.** Sibling doc for the v1 broker
 ([DESIGN.md](DESIGN.md)); answers DESIGN.md §13 risk 7 ("persistence needs its own design doc").
-M2.0–M2.3 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
+M2.0–M2.4 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
 source-gen config, wildcard non-overlap validation, non-blocking native ingest + writer thread,
 group commit, gap markers and PING health probes; six-subject API, pull consumers, confirmed
-`$STREAM.PUB`, and the C# `StreamsClient` SDK — 119 storage/API/SDK tests); M2.4–M2.6 are the
-implementation milestones below.
+`$STREAM.PUB`, the C# `StreamsClient` SDK; push consumers with FIFO flow-control/redelivery and
+the `bellows-ts/streams` subpath — 124 C# storage/API/SDK/push tests plus 63 TS unit tests and
+live TCP/WS `bell`+`bstreams` tests); M2.5–M2.6 are the implementation milestones below.
 
 ## 1. Problem and boundary
 
@@ -326,6 +327,39 @@ live under the configurable `apiPrefix` (`$STREAM.` default):
 
 ## 7. Client SDKs (M2.3 pull / M2.4 push)
 
+### 6.4 Push consumers + PushEnvelope (M2.4)
+
+- `CONSUMER.CREATE` accepts an optional `push` object: `deliverSubject` (concrete subject, no
+  wildcards), `maxInFlight` (default 64), `maxInFlightBytes` (default 1 MiB, counts payload
+  bytes), `ackWaitMs` (default 30 s), `maxDeliveries` (0 = unlimited) and `ackPolicy`
+  (`explicit` default or `none`). A consumer with `push` becomes a push pump; otherwise it is a
+  pull consumer.
+- Each push pump reads ONLY from the log (woken by append/ack signals plus a bounded tick),
+  keeps `pumpCursor`, an `inFlight` map (seq → attempts/last-delivered/payload bytes) and advances
+  `ackFloor` while `ackFloor < pumpCursor && !inFlight.ContainsKey(ackFloor+1)` (filter-skipped
+  seqs are skipped automatically). Filtered records advance the cursor without delivery. The
+  window pauses when `inFlight.Count` or `inFlightBytes` reaches the configured bounds.
+- Deliveries publish the binary **PushEnvelope** to `deliverSubject` via
+  `PublishInline(deliverSubject, bytes, replyTo: apiPrefix + "ACK")` — `msg.replyTo` exposes the
+  fixed ACK subject to both C# and TS clients. Envelope layout (48-byte fixed header, little-endian):
+  `u8 version, u8 flags (bit0 redelivered), u16 reserved, u64 seq, i64 timestampUnixMs,
+  u32 attempts, u32 recordFlags, u32 streamLen, u32 consumerLen, u32 subjectLen, u32 replyToLen,
+  u32 payloadLen`, then stream | consumer | subject | replyTo | payload UTF-8/raw bytes.
+- Acks/NACKs arrive on `$STREAM.ACK` (`stream`, `consumer`, `seq`, `nack`). An ack removes the
+  seq from `inFlight` (and advances `ackFloor`); a NACK forces it overdue for immediate
+  redelivery. Overdue entries are re-read by O(1) `ReadRecordAt(seq)` and re-published with
+  `Redelivered = true`, `attempts + 1`; when `maxDeliveries` is reached the entry is parked
+  (dropped from `inFlight`, counted in `parked`). `ackPolicy: none` is at-most-once: no in-flight
+  tracking, cursor advances on delivery, no redelivery.
+- Durable push consumers debounce-persist `ackFloor` to `.cur` (flushed on delete/API dispose);
+  on restart `pumpCursor = ackFloor` and unacked records are delivered again (at-least-once).
+  Ephemeral push consumers stay memory-only, are cleaned on inactivity, and never create files.
+- C# push helper: `StreamsClient.SubscribePush(deliverSubject, handler)` uses the underlying
+  client's normal `Subscribe` (auto-reconnect replays it sid-stably), decodes the envelope,
+  invokes `handler`, and on completion publishes ACK (or NACK if the handler throws) to the
+  envelope replyTo; `Dispose()` unsubscribes. TS equivalent: `StreamsClient.subscribePush`
+  with `Promise.resolve(handler(env)).then(ack, nack)`.
+
 ### 7.1 C# `StreamsClient` (`src/Bellows.Streams.Client` — landed M2.3)
 
 - Built over `BellowsClient` with **one muxed persistent inbox**: `client.Subscribe("_INBOX.streams.<hex>")`
@@ -347,17 +381,25 @@ live under the configurable `apiPrefix` (`$STREAM.` default):
 - Gate: run against a server configured with `AliasMax` very small (e.g. 100) to prove zero
   per-request alias burn without reflection.
 
-### 7.2 `bellows-ts/streams` (in the `bellows-ts` repo)
+### 7.2 `bellows-ts/streams` (in the `bellows-ts` repo — landed M2.4)
 
-- `src/streams.ts` + `"./streams"` export subpath; pure TS `DataView` codecs (browser-safe bundle —
-  same purity discipline as the main client).
-- TS `client.request()` already uses an inline inbox (no inbox alias burn), so TS pull `fetch` can
-  use `client.request` directly or a muxed inbox; `ack` publishes binary to constant `$STREAM.ACK`
-  (one cached alias).
-- Push subscribe parses the binary `PushEnvelope` via `DataView` and auto-acks/nacks after the
-  handler promise settles: `Promise.resolve(handler(...)).then(ack, nack)`.
-- Push subscription uses the underlying client's normal `Subscribe` so auto-reconnect replays it.
-- Gate: live `bell` + `bstreams` tests over both native WebSocket (browser build) and TCP.
+- `src/streams.ts` + `"./streams"` export subpath (built to `dist/streams.js`/`.d.ts`); pure TS
+  `DataView`/`Uint8Array` codecs matching `ControlWire` byte-for-byte (browser-safe: zero node:*
+  imports, zero runtime deps). Exports `StreamsClient` + exported wire codecs for tests/tools.
+- `StreamsClient`: `info`/`createConsumer`/`deleteConsumer` (JSON via `client.request`),
+  `publish`/`fetch` (binary request/reply), `ack`/`nack` (binary publish to constant `$STREAM.ACK`),
+  `subscribePush` (normal underlying `subscribe` so auto-reconnect replays it; parses the
+  `PushEnvelope` via DataView and `Promise.resolve(handler(...)).then(ack, nack)`), and `consume`
+  async generator (long-poll Fetch + cumulative `ackSeq` piggyback after each advanced yield).
+  `apiPrefix`/`apiToken` options flow into requests and ACK frames.
+- TS `client.request()` uses an inline inbox (no inbox alias burn), so pull `fetch` uses it
+  directly; `publish`'s control subject is one of the fixed subjects (one cached alias), acks to
+  constant `$STREAM.ACK` (1 alias).
+- Live gate (landed): `tests-live/streams.live.ts` spawns real AOT `bell` + `bstreams serve` and
+  exercises TCP (Node entry) and native WebSocket (browser entry, cross-transport push delivery)
+  pull/push paths; `tests/streams.test.ts` covers codecs/auto-ack/consume offline.
+  `scripts/package-compat-check.mjs` also typechecks `bellows-ts/streams` in NodeNext and
+  DOM-only Bundler consumers.
 
 ## 8. Dogfood fixes to `Bellows.Client` (M2.0 — landed)
 
@@ -466,12 +508,22 @@ bstreams consumers --connect host:port                        # list consumers v
 | **M2.1** (done) | Segmented `MemoryMap` storage engine: headers, CRC scan recovery, group commit, retention, `ReadRecordAt` (plus data-dir lock, cursor atomic store, 25 tests). |
 | **M2.2** (done) | Config source-gen, wildcard non-overlap validation, reserved-prefix filter, non-blocking native size-class ingest (`NativeBlock` + `MpMcRing<nint>` free lists → `MpMcRing<IngestItem>`, zero managed allocation on the pump callback), writer thread (seq/CRC/mapped copy), group commit every `syncMs`, append/commit signals, reconnect gap markers, periodic `PingAsync` health probes. |
 | **M2.3** (done) | Six-subject API (binary + JSON FETCH), pull consumers with durable cursor + serial lease/long-poll/filter/NACK redelivery, confirmed `$STREAM.PUB` (sync barrier + bounded `FlatMap` msgId dedupe), constant-time `--api-token` on mutating endpoints, C# `StreamsClient` muxed inbox SDK; tiny-`AliasMax` no-burn test; durable reload/ephemeral expiry gates. |
-| **M2.4** | Push consumers + flow control/redelivery; C# push helper; `bellows-ts/streams` subpath with binary codecs and auto-ack; WS + TCP live tests. |
+| **M2.4** (done) | Push consumers on the same engine (FIFO `pumpCursor`/`inFlight`/`ackFloor`, bounded window, filter skip, O(1) redelivery timer + attempts/maxDeliveries park, ackPolicy none, debounced durable cursor, ephemeral reap); binary PushEnvelope codec; C# `SubscribePush` auto-ack/nack helper; `bellows-ts/streams` subpath exporting `StreamsClient` + DataView codecs; offline TS tests + real bell+bstreams TCP/WS live tests; minimal `bstreams serve` host. |
 | **M2.5** | `bstreams` CLI verbs/signals/exit codes; Streams test + AotSmoke projects; `scripts/streams-check.sh`; new CI jobs; `release-streams.yml`. |
 | **M2.6** | `bellows-draw` Streams integration: `DRAW` stream config, ephemeral replay consumer + live buffering/dedupe, auto-detect fallback, no-peers-replay killer e2e + crash/disk hygiene. |
 
 ## 14. Change notes
 
+- 2026-12-23 — M2.4 landed (`Api/StreamsApiServer` push pump + ack handling, `Wire/ControlWire`
+  PushEnvelope codec, `ControlJson` push config/info fields, `StreamsClient.SubscribePush`,
+  `tests/Bellows.Streams.Tests/PushTests.cs`, `bellows-ts/src/streams.ts` + package export,
+  `tests/streams.test.ts`, `tests-live/streams.live.ts` + harness, `tools/Bellows.Streams`
+  minimal `serve` host): push consumers read only the log via per-consumer pumps; flow control
+  pauses at maxInFlight/maxInFlightBytes; redelivery timer with Redelivered/attempts and
+  maxDeliveries parking; ackPolicy none; debounced durable ackFloor persisted in `.cur` with
+  reload; ephemeral push consumers memory-only and reaped. C# and TS push helpers auto-ack/nack
+  after handler completion; live tests pass over TCP and native WebSocket. 124 C# Streams tests,
+  63 TS unit tests, 2 live TS tests green.
 - 2026-12-23 — M2.3 landed (`src/Bellows.Streams/Api/StreamsApiServer.cs`,
   `src/Bellows.Streams/Wire/ControlWire.cs` + `ControlJson.cs`, `StreamsRuntime` confirmed-PUB
   queue + `FlatMap<ulong,ulong>` dedupe window, `src/Bellows.Streams.Client/StreamsClient.cs`,

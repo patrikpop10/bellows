@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- bstreams CLI (docs/STREAMS.md §9): NativeAOT sidecar serving Streams over BWP.
+       M2.4 adds the minimal `serve` host used by cross-language live tests; M2.5 completes the
+       verb set, flags/env precedence and process gates. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>bstreams</AssemblyName>
+    <RootNamespace>Bellows.Streams.Cli</RootNamespace>
+    <PublishAot>true</PublishAot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bellows.Streams/Bellows.Streams.csproj" />
+  </ItemGroup>
+
+</Project>

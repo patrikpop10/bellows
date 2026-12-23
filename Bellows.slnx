@@ -18,6 +18,7 @@
     <Project Path="tools/Bellows.BusBench/Bellows.BusBench.csproj" />
     <Project Path="tools/Bellows.Cli/Bellows.Cli.csproj" />
     <Project Path="tools/Bellows.GenGoldens/Bellows.GenGoldens.csproj" />
+    <Project Path="tools/Bellows.Streams/Bellows.Streams.csproj" />
     <Project Path="tools/Bellows.Stress/Bellows.Stress.csproj" />
   </Folder>
   <Folder Name="/examples/">

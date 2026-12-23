@@ -54,6 +54,23 @@ public sealed class InfoConsumerDto
     public ulong LeaseFrom { get; set; }
     public ulong LeaseTo { get; set; }
     public long LeaseDeadlineUnixMs { get; set; }
+    public string? DeliverSubject { get; set; }
+    public ulong AckFloor { get; set; }
+    public ulong PumpCursor { get; set; }
+    public int InFlight { get; set; }
+    public long InFlightBytes { get; set; }
+    public long Parked { get; set; }
+    public string? AckPolicy { get; set; }
+}
+
+public sealed class PushConfigDto
+{
+    public string? DeliverSubject { get; set; }
+    public int? MaxInFlight { get; set; }
+    public int? MaxInFlightBytes { get; set; }
+    public int? AckWaitMs { get; set; }
+    public int? MaxDeliveries { get; set; }
+    public string? AckPolicy { get; set; }
 }
 
 public sealed class CreateConsumerRequest
@@ -65,6 +82,7 @@ public sealed class CreateConsumerRequest
     public bool Ephemeral { get; set; }
     public string? FilterSubject { get; set; }
     public string? Start { get; set; }
+    public PushConfigDto? Push { get; set; }
 }
 
 public sealed class CreateConsumerResponse
@@ -79,6 +97,7 @@ public sealed class CreateConsumerResponse
     public string? Start { get; set; }
     public ulong AckSeq { get; set; }
     public ulong FirstSeq { get; set; }
+    public string? DeliverSubject { get; set; }
 }
 
 public sealed class DeleteConsumerRequest
@@ -152,6 +171,7 @@ public sealed class ConsumerDefinitionDto
     public string? FilterSubject { get; set; }
     public string? Start { get; set; }
     public long CreatedUnixMs { get; set; }
+    public PushConfigDto? Push { get; set; }
 }
 
 [JsonSourceGenerationOptions(
@@ -170,4 +190,5 @@ public sealed class ConsumerDefinitionDto
 [JsonSerializable(typeof(FetchJsonResponse))]
 [JsonSerializable(typeof(ResponseIdDto))]
 [JsonSerializable(typeof(ConsumerDefinitionDto))]
+[JsonSerializable(typeof(PushConfigDto))]
 internal partial class ControlJsonContext : JsonSerializerContext;

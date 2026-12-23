@@ -37,6 +37,33 @@ internal sealed class StreamsApiServer : IDisposable
         public ulong PendingSkipped;
         public long LastActivityUnixMs;
         public long CreatedUnixMs;
+
+        // push consumer state
+        public bool IsPush;
+        public string? DeliverSubject;
+        public int MaxInFlight;
+        public int MaxInFlightBytes;
+        public long AckWaitMs;
+        public int MaxDeliveries;
+        public bool AckNone;
+        public ulong AckFloor;
+        public ulong PumpCursor;
+        public readonly Dictionary<ulong, InFlightEntry> InFlight = [];
+        public long InFlightBytes;
+        public long PushParked;
+        public bool DurableDirty;
+        public long LastPersistMs;
+        public CancellationTokenSource? PushCts;
+        public Task? PushTask;
+        public ulong WakeSeq;
+        public readonly SeqSignal PushSignal = new();
+    }
+
+    private sealed class InFlightEntry
+    {
+        public long LastDeliveredMs;
+        public int Attempts;
+        public int PayloadLen;
     }
 
     private sealed class FetchOutcome
@@ -94,6 +121,7 @@ internal sealed class StreamsApiServer : IDisposable
         _ephemeralMs = Math.Max(1, (long)options.EphemeralConsumerTimeout.TotalMilliseconds);
         _sweepMs = (int)Math.Clamp(_ephemeralMs / 2, 25, 1000);
         LoadDurableConsumers();
+        StartLoadedPushConsumers();
         _reaperTask = Task.Run(ReaperLoop);
     }
 
@@ -137,7 +165,10 @@ internal sealed class StreamsApiServer : IDisposable
         }
         if (expired is null) return;
         foreach (var key in expired)
-            _consumers.Remove(key);
+        {
+            if (_consumers.Remove(key, out ConsumerState? state))
+                state.PushCts?.Cancel();
+        }
     }
 
     private void LoadDurableConsumers()
@@ -166,6 +197,12 @@ internal sealed class StreamsApiServer : IDisposable
                 string? filter = string.IsNullOrEmpty(dto?.FilterSubject) ? null : dto!.FilterSubject;
                 if (filter is not null && !SubjectPatterns.IsValid(filter)) continue;
                 string start = string.IsNullOrWhiteSpace(dto?.Start) ? "first" : dto!.Start!;
+                PushSpec? pushSpec = null;
+                if (dto?.Push is not null)
+                {
+                    try { pushSpec = ValidatePushSpec(dto.Push); }
+                    catch { continue; }
+                }
                 string cursorPath = ConsumerCursorStore.CursorPath(_storage.DataDirectory, streamName, name);
                 CursorRead cursor;
                 if (File.Exists(cursorPath))
@@ -210,6 +247,20 @@ internal sealed class StreamsApiServer : IDisposable
                     LastActivityUnixMs = NowMs(),
                     CreatedUnixMs = dto?.CreatedUnixMs ?? 0,
                 };
+                if (pushSpec is not null)
+                {
+                    state.IsPush = true;
+                    state.DeliverSubject = pushSpec.DeliverSubject;
+                    state.MaxInFlight = pushSpec.MaxInFlight;
+                    state.MaxInFlightBytes = pushSpec.MaxInFlightBytes;
+                    state.AckWaitMs = pushSpec.AckWaitMs;
+                    state.MaxDeliveries = pushSpec.MaxDeliveries;
+                    state.AckNone = pushSpec.AckNone;
+                    state.AckFloor = cursor.AckSeq;
+                    state.PumpCursor = cursor.AckSeq;
+                    state.AckSeq = cursor.AckSeq;
+                    state.LastPersistMs = NowMs();
+                }
                 _consumers[(streamName, name)] = state;
             }
         }
@@ -351,6 +402,13 @@ internal sealed class StreamsApiServer : IDisposable
                     LeaseFrom = c.LeaseFrom,
                     LeaseTo = c.LeaseTo,
                     LeaseDeadlineUnixMs = c.LeaseDeadlineUnixMs,
+                    DeliverSubject = c.DeliverSubject,
+                    AckFloor = c.IsPush ? c.AckFloor : c.AckSeq,
+                    PumpCursor = c.PumpCursor,
+                    InFlight = c.InFlight.Count,
+                    InFlightBytes = c.InFlightBytes,
+                    Parked = c.PushParked,
+                    AckPolicy = c.IsPush ? (c.AckNone ? "none" : "explicit") : null,
                 });
             }
         }
@@ -410,6 +468,7 @@ internal sealed class StreamsApiServer : IDisposable
             StreamLog log = _runtime.Streams[streamIndex];
             string? filter = string.IsNullOrEmpty(req.FilterSubject) ? null : req.FilterSubject;
             if (filter is not null) SubjectPatterns.Validate(filter);
+            PushSpec? pushSpec = req.Push is null ? null : ValidatePushSpec(req.Push);
             long nowMs = NowMs();
             lock (_gate)
             {
@@ -429,9 +488,23 @@ internal sealed class StreamsApiServer : IDisposable
                     LastActivityUnixMs = nowMs,
                     CreatedUnixMs = nowMs,
                 };
+                if (pushSpec is not null)
+                {
+                    state.IsPush = true;
+                    state.DeliverSubject = pushSpec.DeliverSubject;
+                    state.MaxInFlight = pushSpec.MaxInFlight;
+                    state.MaxInFlightBytes = pushSpec.MaxInFlightBytes;
+                    state.AckWaitMs = pushSpec.AckWaitMs;
+                    state.MaxDeliveries = pushSpec.MaxDeliveries;
+                    state.AckNone = pushSpec.AckNone;
+                    state.AckFloor = ack;
+                    state.PumpCursor = ack;
+                    state.LastPersistMs = nowMs;
+                }
                 if (!req.Ephemeral)
-                    PersistNewDurable(streamName, name, filter, startSpec, ack, nowMs);
+                    PersistNewDurable(streamName, name, filter, startSpec, ack, nowMs, req.Push);
                 _consumers[(streamName, name)] = state;
+                if (state.IsPush) StartPushLoopLocked(state);
                 response = new CreateConsumerResponse
                 {
                     Ok = true,
@@ -443,6 +516,7 @@ internal sealed class StreamsApiServer : IDisposable
                     Start = startSpec,
                     AckSeq = ack,
                     FirstSeq = log.FirstSeq,
+                    DeliverSubject = state.DeliverSubject,
                 };
             }
         }
@@ -461,7 +535,8 @@ internal sealed class StreamsApiServer : IDisposable
         Reply(msg.ReplyTo, JsonBytes(response, ControlJsonContext.Default.CreateConsumerResponse));
     }
 
-    private void PersistNewDurable(string stream, string name, string? filter, string start, ulong ack, long createdMs)
+    private void PersistNewDurable(string stream, string name, string? filter, string start, ulong ack,
+        long createdMs, PushConfigDto? push = null)
     {
         ConsumerCursorStore.WriteCursorAtomic(_storage.DataDirectory, stream, name, ack);
         string path = ConsumerCursorStore.DefinitionPath(_storage.DataDirectory, stream, name);
@@ -474,6 +549,7 @@ internal sealed class StreamsApiServer : IDisposable
             FilterSubject = filter,
             Start = start,
             CreatedUnixMs = createdMs,
+            Push = push,
         }, ControlJsonContext.Default.ConsumerDefinitionDto);
         string tmp = Path.Combine(dir, "." + name + "." + Guid.NewGuid().ToString("N") + ".tmp");
         try
@@ -524,6 +600,12 @@ internal sealed class StreamsApiServer : IDisposable
             {
                 if (!_consumers.Remove((streamName, name), out ConsumerState? state))
                     throw new KeyNotFoundException($"no such consumer '{name}' on stream '{streamName}'");
+                if (state.IsPush)
+                {
+                    if (state.DurableDirty && !state.Ephemeral)
+                        FlushPushCursorLocked(state, NowMs());
+                    state.PushCts?.Cancel();
+                }
                 if (!state.Ephemeral)
                 {
                     string jsonPath = ConsumerCursorStore.DefinitionPath(_storage.DataDirectory, streamName, name);
@@ -861,7 +943,8 @@ internal sealed class StreamsApiServer : IDisposable
         if (c.Ephemeral) return;
         try
         {
-            ConsumerCursorStore.WriteCursorAtomic(_storage.DataDirectory, c.Stream, c.Name, c.AckSeq);
+            ulong value = c.IsPush ? c.AckFloor : c.AckSeq;
+            ConsumerCursorStore.WriteCursorAtomic(_storage.DataDirectory, c.Stream, c.Name, value);
         }
         catch (IOException)
         {
@@ -925,7 +1008,24 @@ internal sealed class StreamsApiServer : IDisposable
         lock (_gate)
         {
             if (!_consumers.TryGetValue((streamName, consumerName), out ConsumerState? c)) return;
-            c.LastActivityUnixMs = NowMs();
+            long nowMs = NowMs();
+            c.LastActivityUnixMs = nowMs;
+            if (c.IsPush)
+            {
+                if (c.AckNone) return;
+                if (req.Nack)
+                {
+                    if (c.InFlight.TryGetValue(req.Seq, out InFlightEntry? nakEntry))
+                        nakEntry.LastDeliveredMs = long.MinValue / 4; // force overdue redelivery next pump pass
+                }
+                else if (c.InFlight.Remove(req.Seq, out InFlightEntry? acked))
+                {
+                    c.InFlightBytes -= acked.PayloadLen;
+                    AdvancePushAckFloorLocked(c, nowMs);
+                }
+                c.PushSignal.Advance(++c.WakeSeq);
+                return;
+            }
             StreamLog log = _runtime.Streams[streamIndex];
             if (req.Nack)
             {
@@ -953,7 +1053,279 @@ internal sealed class StreamsApiServer : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_gate)
+        {
+            long nowMs = NowMs();
+            foreach (ConsumerState c in _consumers.Values)
+            {
+                if (!c.IsPush) continue;
+                if (c.DurableDirty && !c.Ephemeral)
+                    FlushPushCursorLocked(c, nowMs);
+                c.PushCts?.Cancel();
+            }
+        }
         try { _disposeCts.Cancel(); } catch { }
         try { _reaperTask.Wait(TimeSpan.FromSeconds(1)); } catch { }
+    }
+
+    // ------------------------------------------------------------------ push consumers
+    private sealed record PushSpec(string DeliverSubject, int MaxInFlight, int MaxInFlightBytes,
+        long AckWaitMs, int MaxDeliveries, bool AckNone);
+
+    private static PushSpec ValidatePushSpec(PushConfigDto p)
+    {
+        string deliver = p.DeliverSubject ?? "";
+        if (deliver.Length == 0)
+            throw new ArgumentException("push.deliverSubject must not be empty");
+        string[] tokens = SubjectPatterns.Validate(deliver);
+        foreach (string token in tokens)
+            if (token is "*" or ">")
+                throw new ArgumentException("push.deliverSubject must be a concrete subject (no wildcards)");
+        int maxInFlight = p.MaxInFlight ?? 64;
+        if (maxInFlight <= 0)
+            throw new ArgumentException("push.maxInFlight must be > 0");
+        int maxBytes = p.MaxInFlightBytes ?? 1_048_576;
+        if (maxBytes <= 0)
+            throw new ArgumentException("push.maxInFlightBytes must be > 0");
+        int ackWait = p.AckWaitMs ?? 30_000;
+        if (ackWait <= 0)
+            throw new ArgumentException("push.ackWaitMs must be > 0");
+        int maxDeliveries = p.MaxDeliveries ?? 0;
+        if (maxDeliveries < 0)
+            throw new ArgumentException("push.maxDeliveries must be >= 0");
+        string policy = string.IsNullOrEmpty(p.AckPolicy) ? "explicit" : p.AckPolicy;
+        if (policy is not ("explicit" or "none"))
+            throw new ArgumentException($"push.ackPolicy must be 'explicit' or 'none' (got '{policy}')");
+        return new PushSpec(deliver, maxInFlight, maxBytes, ackWait, maxDeliveries, policy == "none");
+    }
+
+    private void StartLoadedPushConsumers()
+    {
+        lock (_gate)
+        {
+            foreach (ConsumerState c in _consumers.Values)
+                if (c.IsPush) StartPushLoopLocked(c);
+        }
+    }
+
+    private void StartPushLoopLocked(ConsumerState c)
+    {
+        if (c.PushCts is not null) return;
+        var cts = new CancellationTokenSource();
+        c.PushCts = cts;
+        c.PushTask = Task.Run(() => PushLoopAsync(c, cts.Token));
+    }
+
+    private void AdvancePushAckFloorLocked(ConsumerState c, long nowMs)
+    {
+        ulong before = c.AckFloor;
+        while (c.AckFloor < c.PumpCursor && !c.InFlight.ContainsKey(c.AckFloor + 1))
+            c.AckFloor++;
+        if (c.AckFloor != before && !c.Ephemeral)
+        {
+            c.DurableDirty = true;
+            if (nowMs - c.LastPersistMs >= 100)
+                FlushPushCursorLocked(c, nowMs);
+        }
+    }
+
+    private void FlushPushCursorLocked(ConsumerState c, long nowMs)
+    {
+        if (c.Ephemeral || !c.IsPush) return;
+        PersistCursorLocked(c);
+        c.DurableDirty = false;
+        c.LastPersistMs = nowMs;
+    }
+
+    private PushEnvelope BuildPushEnvelope(ConsumerState c, StreamRecord rec, bool redelivered, int attempts)
+    {
+        return new PushEnvelope
+        {
+            Redelivered = redelivered,
+            Seq = rec.Seq,
+            TimestampUnixMs = rec.TimestampUnixMs,
+            Attempts = (uint)Math.Max(1, attempts),
+            RecordFlags = rec.Flags,
+            Stream = c.Stream,
+            Consumer = c.Name,
+            Subject = rec.SubjectText,
+            ReplyTo = rec.ReplyTo.Length == 0 ? null : rec.ReplyToText,
+            Payload = rec.Payload,
+        };
+    }
+
+    private async Task PushLoopAsync(ConsumerState c, CancellationToken ct)
+    {
+        string ackSubject = _runtime.Config.ApiPrefix + "ACK";
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                long nowMs = NowMs();
+                ulong waitLastSeq = 0;
+                ulong wakeSnapshot = 0;
+                int waitMs = 50;
+                lock (_gate)
+                {
+                    if (!_consumers.TryGetValue((c.Stream, c.Name), out ConsumerState? current) ||
+                        !ReferenceEquals(current, c))
+                        break;
+                    if (!_runtime.TryGetStreamIndex(c.Stream, out int streamIndex))
+                        break;
+                    StreamLog log = _runtime.Streams[streamIndex];
+                    string deliverSubject = c.DeliverSubject!;
+
+                    // 1. overdue redeliveries / maxDeliveries parking
+                    List<ulong>? overdue = null;
+                    foreach (var kv in c.InFlight)
+                    {
+                        if (nowMs - kv.Value.LastDeliveredMs >= c.AckWaitMs)
+                            (overdue ??= []).Add(kv.Key);
+                    }
+                    if (overdue is not null)
+                    {
+                        overdue.Sort();
+                        foreach (ulong seq in overdue)
+                        {
+                            if (!c.InFlight.TryGetValue(seq, out InFlightEntry? entry)) continue;
+                            if (c.MaxDeliveries > 0 && entry.Attempts >= c.MaxDeliveries)
+                            {
+                                c.InFlight.Remove(seq);
+                                c.InFlightBytes -= entry.PayloadLen;
+                                c.PushParked++;
+                                AdvancePushAckFloorLocked(c, nowMs);
+                                continue;
+                            }
+                            StreamRecord? rec = log.ReadRecordAt(seq);
+                            if (rec is null)
+                            {
+                                c.InFlight.Remove(seq);
+                                c.InFlightBytes -= entry.PayloadLen;
+                                AdvancePushAckFloorLocked(c, nowMs);
+                                continue;
+                            }
+                            entry.Attempts++;
+                            entry.LastDeliveredMs = nowMs;
+                            byte[] env = ControlWire.EncodePushEnvelope(
+                                BuildPushEnvelope(c, rec, redelivered: true, entry.Attempts));
+                            try
+                            {
+                                BellowsClient? cli = _client;
+                                if (cli is not null)
+                                    cli.PublishInline(deliverSubject, env, replyTo: ackSubject);
+                            }
+                            catch
+                            {
+                                // link down: entry stays in flight and will retry on a later tick
+                            }
+                        }
+                    }
+
+                    // 2. new deliveries inside the bounded window
+                    int burst = 0;
+                    int burstLimit = c.AckNone ? c.MaxInFlight : int.MaxValue;
+                    while (c.PumpCursor < log.LastSeq && burst < burstLimit)
+                    {
+                        if (!c.AckNone && (c.InFlight.Count >= c.MaxInFlight || c.InFlightBytes >= c.MaxInFlightBytes))
+                            break;
+                        ulong next = c.PumpCursor + 1;
+                        StreamRecord? rec = log.ReadRecordAt(next);
+                        if (rec is null)
+                        {
+                            c.PumpCursor = next;
+                            continue;
+                        }
+                        if (c.FilterSubject is string filter && !SubjectPatterns.Matches(filter, rec.SubjectText))
+                        {
+                            c.PumpCursor = next;
+                            continue;
+                        }
+                        if (!c.AckNone && c.InFlight.Count > 0 &&
+                            c.InFlightBytes + rec.Payload.Length > c.MaxInFlightBytes)
+                            break;
+                        byte[] env = ControlWire.EncodePushEnvelope(
+                            BuildPushEnvelope(c, rec, redelivered: false, attempts: 1));
+                        bool published = false;
+                        try
+                        {
+                            BellowsClient? cli = _client;
+                            if (cli is not null)
+                            {
+                                cli.PublishInline(deliverSubject, env, replyTo: ackSubject);
+                                published = true;
+                            }
+                        }
+                        catch
+                        {
+                            published = false;
+                        }
+                        if (!published) break;
+                        c.PumpCursor = next;
+                        burst++;
+                        c.LastActivityUnixMs = nowMs;
+                        if (c.AckNone)
+                        {
+                            c.AckFloor = c.PumpCursor;
+                            if (!c.Ephemeral)
+                            {
+                                c.DurableDirty = true;
+                                if (nowMs - c.LastPersistMs >= 100)
+                                    FlushPushCursorLocked(c, nowMs);
+                            }
+                        }
+                        else
+                        {
+                            c.InFlight[next] = new InFlightEntry
+                            {
+                                LastDeliveredMs = nowMs,
+                                Attempts = 1,
+                                PayloadLen = rec.Payload.Length,
+                            };
+                            c.InFlightBytes += rec.Payload.Length;
+                        }
+                    }
+                    AdvancePushAckFloorLocked(c, nowMs);
+                    if (c.DurableDirty && nowMs - c.LastPersistMs >= 100)
+                        FlushPushCursorLocked(c, nowMs);
+
+                    waitLastSeq = log.LastSeq;
+                    wakeSnapshot = c.WakeSeq;
+                    long nextDue = long.MaxValue;
+                    foreach (var kv in c.InFlight)
+                    {
+                        long due = kv.Value.LastDeliveredMs + c.AckWaitMs;
+                        if (due < nextDue) nextDue = due;
+                    }
+                    waitMs = 50;
+                    if (nextDue != long.MaxValue)
+                    {
+                        long remain = nextDue - nowMs;
+                        waitMs = (int)Math.Clamp(remain, 1, 50);
+                    }
+                    if (c.AckNone && burst >= burstLimit) waitMs = 1;
+                }
+
+                try
+                {
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    Task delay = Task.Delay(waitMs, linked.Token);
+                    Task appendWait = _runtime.WaitForAppendAsync(c.Stream, waitLastSeq, linked.Token).AsTask();
+                    Task wakeWait = c.PushSignal.WaitAsync(wakeSnapshot, linked.Token);
+                    await Task.WhenAny(delay, appendWait, wakeWait).ConfigureAwait(false);
+                    linked.Cancel();
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+            // push pump stops on unexpected fault; API state remains queryable
+        }
     }
 }
