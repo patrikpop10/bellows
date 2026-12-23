@@ -128,7 +128,7 @@ internal sealed class OpsServer : IAsyncDisposable
         J("server_id", _server.Config.ServerId);
         J("engine", _server.Config.Engine == ServerEngine.EpollReactor ? "epoll-reactor" : "bcl-async");
         Jv("bwp_protocol_version", Bwp.ProtocolVersion.ToString());
-        Jv("version", "\"0.1.0\"");
+        Jv("version", "\"0.2.0\"");
         Jv("workers", Math.Max(1, _server.Config.WorkerCount).ToString());
         Jv("port", _server.Port.ToString());
         Jv("ops_port", Port.ToString());
