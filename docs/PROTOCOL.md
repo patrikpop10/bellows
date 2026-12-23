@@ -1,6 +1,7 @@
 # BWP — Bellows Wire Protocol · v0.1 (normative)
 
-> Protocol version byte: **1**. Transport: TCP. All integers little-endian. This document is the
+> Protocol version byte: **1**. Transport: TCP (and an optional RFC 6455 WebSocket transport binding
+> carrying the identical BWP byte stream — §13). All integers little-endian. This document is the
 > source of truth; `src/Bellows/Protocol/Wire/Goldens.cs` (byte-exact vectors, §12) is validated
 > against it by both the server and client test suites (DESIGN.md B2/§9).
 >
@@ -216,3 +217,46 @@ Reference encoder vectors (regenerate: `dotnet run --project tools/Bellows.GenGo
 | `deliver` | 44 | 2800000014000000010000006500000000000000010200000d007265706c792e696e626f782e78776f726c64 |
 | `optional_unknown` | 8 | 04000000ffff8000 |
 
+
+## 13. WebSocket transport binding (post-1.0, native `--ws-port`)
+
+BWP frames are identical in kind, layout, aliasing, limits (§9) and liveness (§7); only the underlying
+byte carrier changes. Native WebSocket support lives on its **own listener port** (`--ws-port` /
+`BELLOWS_WS_PORT` or `ServerConfig.WsPort`, default `-1` = off), never on the TCP BWP port, so the
+"HELLO is the first bytes on the connection" rule (§4) is never overloaded with HTTP detection.
+
+* **HTTP/1.1 Upgrade (RFC 6455 §4)**: client sends `GET` on `WsPath` (default `/bwp`, query string
+  ignored). Server responds `101 Switching Protocols` with `Upgrade: websocket`, `Connection: Upgrade`,
+  and `Sec-WebSocket-Accept` (`base64(SHA1(key + 258EAFA5-E914-47DA-95CA-C5AB0DC85B11))`).
+* **Subprotocol**: optional. If client offers `bwp` in `Sec-WebSocket-Protocol`, server selects `bwp`;
+  if client offers none (or none matching `bwp`), server accepts without a subprotocol. BWP semantics
+  are identical either way.
+* **Message framing**: BWP is a **byte stream** over WebSocket, not one-BWP-frame-per-WS-message.
+  Binary WS messages (opcode `0x2`) carry opaque stream bytes: a receiver MUST treat them like TCP
+  chunks (feed into the BWP reassembler). A sender MAY put one BWP frame per WS Binary message;
+  `bell` never splits a single `Conn` write across two WS messages (each `IConnTransport.SendAsync`
+  becomes one complete Binary message), but receivers must still tolerate arbitrary stream chunking.
+* **Non-binary messages**: Text WS messages (opcode `0x1`) are refused with WebSocket Close code
+  **1003** (Unsupported Data) and stream EOF — never fed to the BWP parser.
+* **Handshake after 101**: immediately after the HTTP `101` response bytes, server sends **`HELLO`**
+  as its first BWP bytes inside a Binary WS message. Client sends **`START`** (with `token` in
+  `START.token` if broker uses `--token` — browsers cannot set custom HTTP headers on WebSocket, so
+  `START` token auth is the mechanism that works in browsers unchanged) within `HELLO.authTimeoutMs`.
+* **Liveness**: BWP `PING`/`PONG` frames travel inside WebSocket Binary messages, end-to-end between
+  client and `bell` (WebSocket-protocol Ping/Pong keepalive on the server transport is disabled).
+  Note: like TCP client sessions, `bell` answers client `PING` and does not run a periodic client-side
+  PING timer — clients wanting dead-broker detection run their own PING timer (§7).
+* **Close**: BWP `CLOSE(reason, msg)` is sent as a Binary WS message first (including `SLOW_CONSUMER`,
+  `SHUTDOWN`, `AUTH_FAILED` and protocol error closes); then `bell` completes half-close by sending a
+  WebSocket Close frame (`1000` normal) followed by TCP FIN (`Shutdown(Send)`), preserving TCP FIN
+  ordering so in-flight BWP frames are readable before EOF. Peers may close either direction.
+* **Security / TLS**: Origin allowlist via `--ws-origins` / `WsAllowedOrigins` (empty = allow all Origins,
+  same posture as the NATS bridge; `START` token auth still applies). Per-message compression
+  (`permessage-deflate`) is never negotiated. `bell` itself has no native TLS yet (§12 / DESIGN §12):
+  use `wss://` behind a TLS-terminating reverse proxy (Caddy/nginx) forwarding WebSocket Upgrade headers
+  to `ws://127.0.0.1:<ws-port>` (OPS.md).
+* **Engine & mesh**: the WS lane uses the BCL transport lane on both `bcl` and `epoll` servers and
+  registers ordinary local `Router` interest, so WS subscriptions queue-group and forward across an
+  M9 mesh identically to TCP and NATS-bridge subscriptions. In `/varz`, `ws_port` is the bound WS
+  listener port (`0` when off) and `ws_clients` counts attached WS sessions (kept separate from
+  `active_connections` so existing metric semantics do not change).

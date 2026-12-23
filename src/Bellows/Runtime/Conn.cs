@@ -551,27 +551,36 @@ internal sealed class Conn : IDeliveryTarget
         {
             while (taken < 512 && DequeueDelivery(out long ptr))
             {
-                int len = MsgBuf.GetLength(ptr);
-                if (buf is null)
-                    buf = ArrayPool<byte>.Shared.Rent(Math.Max(256 * 1024, len));
-                else if (used + len > buf.Length)
+                // Own the dequeued handle from ring dequeue to release: SendBatchAsync on
+                // mid-burst rollover can throw when the peer closes/aborts mid-flush. Once
+                // dequeued, neither writer cleanup nor RetireDelivery can find this handle.
+                try
                 {
-                    await SendBatchAsync(buf, used);
-                    total += used;
-                    used = 0;
-                    taken = 0;
-                    if (len > buf.Length)
+                    int len = MsgBuf.GetLength(ptr);
+                    if (buf is null)
+                        buf = ArrayPool<byte>.Shared.Rent(Math.Max(256 * 1024, len));
+                    else if (used + len > buf.Length)
                     {
-                        ArrayPool<byte>.Shared.Return(buf);
-                        buf = ArrayPool<byte>.Shared.Rent(len);
+                        await SendBatchAsync(buf, used);
+                        total += used;
+                        used = 0;
+                        taken = 0;
+                        if (len > buf.Length)
+                        {
+                            ArrayPool<byte>.Shared.Return(buf);
+                            buf = ArrayPool<byte>.Shared.Rent(len);
+                        }
                     }
+                    MsgBuf.AsWrittenSpan(ptr).CopyTo(buf.AsSpan(used)); // copied → safe to release
+                    used += len;
+                    taken++;
+                    Interlocked.Add(ref _pendingBytes, -len);
+                    Interlocked.Add(ref _server.Stats.BytesOut, len);
                 }
-                MsgBuf.AsWrittenSpan(ptr).CopyTo(buf.AsSpan(used)); // copied → safe to release
-                used += len;
-                taken++;
-                _pool.Release(ptr);
-                Interlocked.Add(ref _pendingBytes, -len);
-                Interlocked.Add(ref _server.Stats.BytesOut, len);
+                finally
+                {
+                    _pool.Release(ptr);
+                }
             }
             if (used > 0)
             {

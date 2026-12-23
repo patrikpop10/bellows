@@ -40,6 +40,18 @@ public sealed record ServerConfig
     /// server sends" (PROTOCOL §4) never has to become "wait and guess" (docs/CLUSTERING.md's route-port
     /// reasoning applies verbatim).</summary>
     public int NatsPort { get; init; } = -1;
+    /// <summary>post-1.0 WebSocket lane (RFC 6455 transport for BWP): -1 = off, 0 = ephemeral (tests),
+    /// ≥1 = listen there. Separate port like <see cref="NatsPort"/>: HTTP Upgrade happens on its own
+    /// socket so "HELLO is the first BWP frame" never becomes port-sniffing. Browsers and clients speak
+    /// identical BWP frames over WebSocket Binary messages (docs/PROTOCOL.md §13).</summary>
+    public int WsPort { get; init; } = -1;
+    /// <summary>HTTP request path accepted by the WebSocket listener (query strings ignored).</summary>
+    public string WsPath { get; init; } = "/bwp";
+    /// <summary>Optional Origin allowlist for browser CSWSH defence (empty = accept any Origin, same
+    /// posture as the NATS bridge). When non-empty, a missing or mismatched Origin is refused with 403.</summary>
+    public IReadOnlyList<string> WsAllowedOrigins { get; init; } = [];
+    /// <summary>Per-send budget on a WebSocket connection before aborting a stalled peer (ms).</summary>
+    public int WsSendTimeoutMs { get; init; } = 5_000;
     /// <summary>Ops HTTP port (/varz + /healthz, DESIGN §1 M5): -1 = disabled, 0 = ephemeral.</summary>
     public int OpsPort { get; init; } = -1;
 
@@ -94,6 +106,34 @@ public sealed class Server : IAsyncDisposable
     private Socket? _natsListener;
     private Task? _natsAcceptLoop;
     private Task? _natsPingLoop;
+
+    // post-1.0 WebSocket lane: RFC 6455 transport into the same Conn session class (engine-independent
+    // BCL lane, like the route and NATS-bridge lanes). Conns are NOT in _conns so active_connections and
+    // ReactorDump keep their exact historical meanings; ws_clients reports this lane in /varz.
+    private sealed class WsClient
+    {
+        public required Conn Conn { get; init; }
+        public required WebSocketTransport Transport { get; init; }
+        public Task Session { get; set; } = Task.CompletedTask;
+        public int RouterRemoved;
+        public int NativeDisposed;
+    }
+    private readonly List<WsClient> _ws = [];
+    private readonly List<Socket> _wsUpgrading = [];
+    private readonly Lock _wsLock = new();
+    private Socket? _wsListener;
+    private Task? _wsAcceptLoop;
+    private CancellationTokenSource? _wsCts;
+    private Task? _wsSweeper;
+    private int _wsActiveCount;
+
+    /// <summary>Bound WebSocket listener port, 0 when the WS lane is off.</summary>
+    public int WsEndpoint { get; private set; }
+    /// <summary>WebSocket clients attached (including ones mid-BWP-handshake).</summary>
+    public int WsConnections
+    {
+        get { lock (_wsLock) { int n = 0; foreach (WsClient w in _ws) if (!w.Conn.IsClosed) n++; return n; } }
+    }
 
     /// <summary>Bound bridge port, 0 when the bridge is off.</summary>
     public int NatsEndpoint { get; private set; }
@@ -207,6 +247,8 @@ public sealed class Server : IAsyncDisposable
         // Bridge lane alongside it: same engine independence. NATS clients connect unprompted, so the
         // only ordering that matters is being listening before the first CONNECT arrives.
         StartNatsBridge();
+        // WebSocket lane: also engine-independent BCL, for the same reason as the bridge lane.
+        StartWebSockets();
         if (Config.Engine == ServerEngine.EpollReactor)
         {
             if (!Anvil.Interop.Os.IsLinux)
@@ -388,6 +430,204 @@ public sealed class Server : IAsyncDisposable
         lock (_natsLock)
             conns = [.. _nats];
         return string.Join('\n', conns.Select(c => "  " + c.DebugState()));
+    }
+
+    // ---- post-1.0 WebSocket lane ----------------------------------------------------------------
+
+    private void StartWebSockets()
+    {
+        if (Config.WsPort < 0)
+            return;
+        if (string.IsNullOrEmpty(Config.WsPath) || Config.WsPath[0] != '/' ||
+            Config.WsPath.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+        {
+            throw new InvalidOperationException(
+                $"invalid WsPath '{Config.WsPath}': must start with '/' and contain no whitespace or control characters");
+        }
+
+        _wsCts = new CancellationTokenSource();
+        _wsListener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        _wsListener.Bind(new IPEndPoint(IPAddress.Any, Config.WsPort));
+        _wsListener.Listen(512);
+        WsEndpoint = ((IPEndPoint)_wsListener.LocalEndPoint!).Port;
+        _wsAcceptLoop = WsAcceptLoopAsync(_wsCts.Token);
+        // BCL StartAsync starts _sweeper on the BCL engine branch only. On EpollReactor this lane's
+        // Conn delivery rings still retire through Router.SweepRetired, so run the same sweeper loop
+        // (idempotent under Router's lock) on this lane's own token and join it in StopWebSocketsAsync.
+        if (Config.Engine == ServerEngine.EpollReactor)
+            _wsSweeper = SweepLoopAsync(_wsCts.Token);
+    }
+
+    private async Task WsAcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            Socket sock;
+            try { sock = await _wsListener!.AcceptAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+            catch (SocketException) { break; }
+            catch (ObjectDisposedException) { break; }
+
+            sock.NoDelay = true;
+            lock (_wsLock)
+            {
+                if (ct.IsCancellationRequested || StoppingRequested || DrainRequested)
+                {
+                    try { sock.Close(0); } catch { }
+                    if (ct.IsCancellationRequested) return;
+                    continue;
+                }
+                _wsUpgrading.Add(sock);
+            }
+            // Never await HTTP upgrade inline on the accept loop: a slow-loris header trickle must
+            // not block other WebSocket clients from being accepted.
+            _ = HandleWsUpgradeAsync(sock, ct);
+        }
+    }
+
+    private async Task HandleWsUpgradeAsync(Socket sock, CancellationToken ct)
+    {
+        WebSocketTransport? transport = null;
+        try
+        {
+            transport = await WebSocketUpgrade.TryUpgradeAsync(
+                sock, Config.WsPath, Config.WsAllowedOrigins, 8192,
+                Math.Max(2_000, Config.AuthTimeoutMs * 4), Config.WsSendTimeoutMs, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            transport = null;
+        }
+        finally
+        {
+            lock (_wsLock) _wsUpgrading.Remove(sock);
+        }
+
+        if (transport is null)
+        {
+            try { sock.Dispose(); } catch { }
+            return;
+        }
+
+        var conn = new Conn(this, transport, Pool);
+        var entry = new WsClient { Conn = conn, Transport = transport };
+        var (reader, writer) = conn.Start();
+        Task session = Task.WhenAll(reader, writer);
+        entry.Session = session;
+
+        bool rejectedByDrain = false;
+        lock (_wsLock)
+        {
+            if (ct.IsCancellationRequested || StoppingRequested)
+            {
+                rejectedByDrain = true;
+            }
+            else
+            {
+                _ws.Add(entry);
+                Interlocked.Increment(ref _wsActiveCount);
+            }
+        }
+        if (rejectedByDrain)
+        {
+            conn.Abort();
+            await CompleteWsCoreAsync(entry, session).ConfigureAwait(false);
+            return;
+        }
+        if (DrainRequested)
+            conn.DrainClose();
+
+        _ = CompleteWsCoreAsync(entry, session);
+    }
+
+    private async Task CompleteWsCoreAsync(WsClient entry, Task session)
+    {
+        try { await session.ConfigureAwait(false); }
+        catch { /* Conn loops handle their own faults; never fault this continuation */ }
+
+        RemoveWsFromList(entry);
+        RetireWsRouterOnce(entry);
+        if (session.IsCompleted && Interlocked.CompareExchange(ref entry.NativeDisposed, 1, 0) == 0)
+            entry.Conn.DisposeNative();
+        await entry.Transport.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private void RemoveWsFromList(WsClient entry)
+    {
+        lock (_wsLock)
+        {
+            if (_ws.Remove(entry))
+                Interlocked.Decrement(ref _wsActiveCount);
+        }
+    }
+
+    private void RetireWsRouterOnce(WsClient entry)
+    {
+        if (Interlocked.CompareExchange(ref entry.RouterRemoved, 1, 0) != 0)
+            return;
+        // Rows leave the router before any native teardown or Router disposal: identical rule to
+        // BCL Finish and Nats finish. Delivery-ring disposal stays with Router's sweeper protocol.
+        Router.RemoveConn(entry.Conn);
+    }
+
+    private async Task StopWebSocketsAsync()
+    {
+        Socket? listener;
+        CancellationTokenSource? cts;
+        lock (_wsLock)
+        {
+            listener = _wsListener;
+            cts = _wsCts;
+            _wsListener = null;
+            _wsCts = null;
+        }
+        if (listener is null && cts is null && _wsAcceptLoop is null)
+            return; // WS lane never enabled — zero touch on legacy StopAsync
+
+        try { listener?.Close(); } catch { }
+        try { cts?.Cancel(); } catch { }
+
+        Task? acceptTask = _wsAcceptLoop;
+        Task? sweeperTask = _wsSweeper;
+        WsClient[] conns;
+        Socket[] upgrading;
+        lock (_wsLock)
+        {
+            conns = [.. _ws];
+            upgrading = [.. _wsUpgrading];
+        }
+        foreach (Socket s in upgrading)
+            try { s.Close(0); } catch { }
+
+        foreach (WsClient w in conns)
+            w.Conn.Abort();
+
+        var tasks = new List<Task>();
+        if (acceptTask is not null) tasks.Add(acceptTask);
+        tasks.AddRange(conns.Select(w => w.Session));
+        if (tasks.Count > 0)
+        {
+            try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+            catch (Exception) { }
+        }
+
+        // Ensure every session had Router.RemoveConn called (once!) while Router is still fully alive,
+        // before StopAsync reaches Router.DisposeRetired()/Router.Dispose()/Pool.Dispose().
+        foreach (WsClient w in conns)
+        {
+            RemoveWsFromList(w);
+            RetireWsRouterOnce(w);
+            w.Transport.Abort();
+            if (w.Session.IsCompleted && Interlocked.CompareExchange(ref w.NativeDisposed, 1, 0) == 0)
+                w.Conn.DisposeNative();
+        }
+
+        if (sweeperTask is not null)
+        {
+            try { await sweeperTask.ConfigureAwait(false); }
+            catch (Exception) { }
+        }
+        cts?.Dispose();
     }
 
     private void StartRouting()
@@ -723,6 +963,7 @@ public sealed class Server : IAsyncDisposable
         }
         await StopNatsBridgeAsync().ConfigureAwait(false);
         await StopRoutingAsync().ConfigureAwait(false);
+        await StopWebSocketsAsync().ConfigureAwait(false);
         if (_reactor is not null)
         {
             _reactor.Stop();
@@ -776,6 +1017,13 @@ public sealed class Server : IAsyncDisposable
     public async Task DrainAsync(TimeSpan budget)
     {
         DrainRequested = true;
+        // WS lane is BCL on both engines: stop new WS accepts and drain live WS conns here so both
+        // BCL and EpollReactor servers drain WebSocket clients before StopAsync force-aborts stragglers.
+        try { _wsListener?.Close(); } catch { }
+        WsClient[] wsConns;
+        lock (_wsLock) wsConns = [.. _ws];
+        foreach (WsClient w in wsConns) w.Conn.DrainClose();
+
         if (Config.Engine == ServerEngine.EpollReactor)
         {
             _reactor?.StopAccept();
@@ -791,7 +1039,9 @@ public sealed class Server : IAsyncDisposable
                 c.DrainClose();
         }
         var deadline = Environment.TickCount64 + Math.Max(1, (long)budget.TotalMilliseconds);
-        while (Volatile.Read(ref Stats.ActiveConnections) > 0 && Environment.TickCount64 < deadline)
+        // When WS is off _wsActiveCount is 0 — this reduces to the exact historical loop condition.
+        while ((Volatile.Read(ref Stats.ActiveConnections) > 0 || Volatile.Read(ref _wsActiveCount) > 0) &&
+               Environment.TickCount64 < deadline)
             await Task.Delay(25).ConfigureAwait(false);
         await StopAsync().ConfigureAwait(false);
     }

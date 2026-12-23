@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Text;
 using Anvil.Memory;
 using Bellows.Client;
@@ -18,12 +19,13 @@ return mode switch
     "churn" => Churn(args),
     "fuzz" => await Fuzz(args),
     "wire" => await Wire(args),
+    "wschurn" => WsChurn(args),
     _ => Usage(),
 };
 
 static int Usage()
 {
-    Console.WriteLine("bell-stress churn|fuzz|wire [--conns N] [--cycles N] [--iterations N] [--seed N]");
+    Console.WriteLine("bell-stress churn|fuzz|wire|wschurn [--conns N] [--cycles N] [--iterations N] [--seed N] [--engine bcl|epoll]");
     return 2;
 }
 
@@ -382,4 +384,181 @@ static byte[] MidFrameCut(Random rng)
 {
     var bytes = BuildTextCorpus();
     return bytes[..(1 + rng.Next(Math.Min(bytes.Length, 200)))];
+}
+
+
+// ---- wschurn (post-1.0): WebSocket handshakes, pre-START drops, mid-flow aborts, clean closes --------
+// Existing churn/fuzz/wire verbs are untouched. Drives RFC 6455 + BWP against an in-process Server
+// (bcl or epoll engine) with native-block and pool quiescence canaries.
+
+static int WsChurn(string[] args) => WsChurnAsync(args).GetAwaiter().GetResult();
+
+static async Task<int> WsChurnAsync(string[] args)
+{
+    int conns = int.Parse(GetArg(args, "--conns", "400"));
+    int cycles = int.Parse(GetArg(args, "--cycles", "4"));
+    bool epoll = GetArg(args, "--engine", "bcl") == "epoll";
+    ThreadPool.SetMinThreads(256, 256);
+
+    var cfg = new ServerConfig
+    {
+        Engine = epoll ? ServerEngine.EpollReactor : ServerEngine.BclAsync,
+        Port = 0, WsPort = 0, AuthTimeoutMs = 5_000,
+    };
+    var server = new Server(cfg);
+    await server.StartAsync(new IPEndPoint(IPAddress.Loopback, 0));
+
+    long blocksBase = NativeBlock.LiveBlocks;
+    var throttle = new SemaphoreSlim(32, 32);
+    var rnd = new Random(4242);
+    int opened = 0;
+
+    for (int cycle = 0; cycle < cycles; cycle++)
+    {
+        var batch = new List<Task>(conns);
+        for (int i = 0; i < conns; i++)
+        {
+            int idx = i;
+            await throttle.WaitAsync();
+            batch.Add(Task.Run(async () =>
+            {
+                try
+                {
+                    using var ws = new ClientWebSocket();
+                    if (idx % 3 != 0) ws.Options.AddSubProtocol("bwp");
+                    await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{server.WsEndpoint}/bwp"), CancellationToken.None);
+                    int mode = (cycle + idx) % 4;
+                    if (mode == 1)
+                    {
+                        // Pre-START churn: close immediately after reading HELLO (or before reading).
+                        if (idx % 2 == 0) await WsDrainOneMessageAsync(ws);
+                        ws.Abort();
+                        return;
+                    }
+                    if (!await WsHandshakeBwpAsync(ws)) return;
+                    Interlocked.Increment(ref opened);
+                    // Subscribe + publish a couple of small frames to exercise routing/retirement.
+                    await WsSendBytesAsync(ws, WsSubInline(1, "churn.ws.>"));
+                    await WsSendBytesAsync(ws, WsPubInline("churn.ws.x", "ping"));
+                    await WsSendBytesAsync(ws, WsPubInline("churn.ws.x", "pong"));
+                    switch (mode)
+                    {
+                        case 0: // polite BWP CLOSE then WS close output
+                            await WsSendBytesAsync(ws, WsCloseNormal());
+                            try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+                            break;
+                        case 2: // abrupt WS abort mid-flow (unread PONG/DELIVER backlog in socket)
+                            ws.Abort();
+                            break;
+                        default: // dispose immediately
+                            break;
+                    }
+                }
+                catch
+                {
+                    // Connection-level drops are legal churn inputs; invariants are judged on server debt.
+                }
+                finally
+                {
+                    throttle.Release();
+                }
+            }));
+        }
+        await Task.WhenAll(batch);
+    }
+
+    bool drained = true;
+    long deadline = Environment.TickCount64 + 20_000;
+    while (Environment.TickCount64 < deadline)
+    {
+        if (server.WsConnections == 0 && server.LiveSubscriptions == 0 && server.Pool.Outstanding == 0)
+            break;
+        await Task.Delay(200);
+    }
+    if (server.WsConnections != 0 || server.LiveSubscriptions != 0 || server.Pool.Outstanding != 0)
+        drained = false;
+
+    await server.StopAsync();
+    GC.Collect();
+    GC.WaitForPendingFinalizers();
+    GC.Collect();
+    long end = NativeBlock.LiveBlocks;
+    bool ok = drained && end <= blocksBase;
+    Console.WriteLine($"WSCHURN {(ok ? "PASS" : "FAIL")}: engine={(epoll ? "epoll" : "bcl")} welcomed={opened}/{conns * cycles} (rest intentional pre-START drops) " +
+                      $"wsConns={server.WsConnections} liveSubs={server.LiveSubscriptions} poolOut={server.Pool.Outstanding} " +
+                      $"liveBlocks base={blocksBase} end={end}");
+    return ok ? 0 : 1;
+}
+
+static async Task<bool> WsHandshakeBwpAsync(ClientWebSocket ws)
+{
+    byte[] buf = new byte[8192];
+    int have = 0;
+    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    async Task<byte[]?> ReadOneAsync()
+    {
+        while (true)
+        {
+            if (have >= 8)
+            {
+                uint fl = BitConverter.ToUInt32(buf, 0);
+                if (fl >= 4 && 4 + fl <= buf.Length && have >= 4 + (int)fl)
+                {
+                    byte[] frame = buf[..(4 + (int)fl)];
+                    int rest = have - (4 + (int)fl);
+                    Array.Copy(buf, 4 + (int)fl, buf, 0, rest);
+                    have = rest;
+                    return frame;
+                }
+            }
+            var r = await ws.ReceiveAsync(buf.AsMemory(have, buf.Length - have), cts.Token);
+            if (r.MessageType == WebSocketMessageType.Close) return null;
+            have += r.Count;
+        }
+    }
+    var hello = await ReadOneAsync();
+    if (hello is null || BitConverter.ToUInt16(hello, 4) != (ushort)Bellows.Protocol.Wire.FrameKind.Hello) return false;
+    byte[] start = new byte[64];
+    var w = new Anvil.IO.BinWriter(start);
+    Bellows.Protocol.Wire.Frames.WriteStart(ref w, Caps.None, "wschurn"u8, [], [], []);
+    await WsSendBytesAsync(ws, start[..(int)w.Position]);
+    var welcome = await ReadOneAsync();
+    return welcome is not null && BitConverter.ToUInt16(welcome, 4) == (ushort)Bellows.Protocol.Wire.FrameKind.Welcome;
+}
+
+static async Task WsDrainOneMessageAsync(ClientWebSocket ws)
+{
+    byte[] b = new byte[256];
+    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    try { await ws.ReceiveAsync(b, cts.Token); } catch { }
+}
+
+static async Task WsSendBytesAsync(ClientWebSocket ws, byte[] data)
+    => await ws.SendAsync(data.AsMemory(), WebSocketMessageType.Binary, true, CancellationToken.None);
+
+static byte[] WsSubInline(uint sid, string subject)
+{
+    byte[] b = new byte[128];
+    var w = new Anvil.IO.BinWriter(b);
+    Bellows.Protocol.Wire.Frames.WriteSub(ref w, sid,
+        SubjectRef.OfInline(Encoding.UTF8.GetBytes(subject)), SubjectRef.None);
+    return b[..(int)w.Position];
+}
+
+static byte[] WsPubInline(string subject, string payload)
+{
+    byte[] subj = Encoding.UTF8.GetBytes(subject);
+    byte[] pay = Encoding.UTF8.GetBytes(payload);
+    byte[] b = new byte[512];
+    var w = new Anvil.IO.BinWriter(b);
+    Bellows.Protocol.Wire.Frames.WritePub(ref w, SubjectRef.OfInline(subj), SubjectRef.None, pay);
+    return b[..(int)w.Position];
+}
+
+static byte[] WsCloseNormal()
+{
+    byte[] b = new byte[32];
+    var w = new Anvil.IO.BinWriter(b);
+    Bellows.Protocol.Wire.Frames.WriteClose(ref w, CloseReason.Normal, "bye"u8);
+    return b[..(int)w.Position];
 }

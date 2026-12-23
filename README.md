@@ -36,8 +36,10 @@ post-1.0 step 1 ✅ — the **NATS ingest bridge**: `nats.go`/natscli clients co
 `--nats-port`, and their subscriptions are ordinary local interest, so they interoperate with BWP
 clients and cross the M9 mesh in both directions. Verified with raw-socket tests (12), the real natscli
 (7 checks incl. inbox muxing and queue split), and three containers (`docker compose`). Plus first-class
-**Docker support** (`Dockerfile`, `docker-compose.yml`, two acceptance scripts). Next: TLS, `MPUB`,
-JetStream-lite — DESIGN §7 tail. Open
+**Docker support** (`Dockerfile`, `docker-compose.yml`, acceptance scripts). Post-1.0 native
+**WebSocket lane** ✅ — opt-in `--ws-port` serves native BWP frames over RFC 6455 binary messages using
+the exact same `Conn` sessions (browsers can speak BWP directly to `bell`, auth/drain/queue groups/mesh
+included; `docs/PROTOCOL.md` §13, DESIGN §26). Next: TLS, `MPUB`, JetStream-lite — DESIGN §7 tail. Open
 non-code items: M6's 12-h soak still needs one uninterrupted powered window (`scripts/soak.sh`,
 harness hardened and validated in M9), and M9's named gaps in `docs/PORTABILITY.md`-style honesty:
 real-AVX-512 hardware for the v4-positive cell, and a multi-host mesh run (the suite proves a 3-node
@@ -50,10 +52,10 @@ troubleshooting, including the nuances that are hard to infer from a reference d
 
 ```bash
 dotnet build Bellows.slnx -c Release
-dotnet test tests/Bellows.Tests -c Release            # 137 tests, both engines, live loopback
+dotnet test tests/Bellows.Tests -c Release            # 206 tests on Linux (both engines; epoll rows Linux-only)
 dotnet test tests/Bellows.Messaging.Tests -c Release  # 48 tests, typed bus over the raw client
 dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && \
-  ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 66/66 incl. epoll engine
+  ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 74/74 incl. epoll + native WS engine
 ```
 
 ### Installing on a fresh machine (no build)
@@ -103,15 +105,15 @@ var answer = await client.RequestAsync("billing.charge", "amount=9"u8); // inbox
 | `src/Bellows/Protocol/Wire` | `FrameReader`, `Frames` codec (G2 headers), `WireBuffer`, `Goldens` | ✅ M1 (13 ns encode / 8 ns decode / 0 B) |
 | `src/Bellows/Routing` | `InternTable` + COW `Router` (exact map + wildcard trie + queue groups) | ✅ M3 (1.56 M deliveries/s) |
 | `src/Bellows.Client` | `BellowsClient`: handshake, alias-cached pub, sub, request, ping, **AutoReconnect + subscription replay** | ✅ M1–M5 |
-| `src/Bellows/Transport` | `IConnTransport` seam + `SocketTransport` (BCL, default) + **epoll/eventfd reactor engine** (opt-in, B16 ADR) | ✅ M2–M4 |
+| `src/Bellows/Transport` | `IConnTransport` seam + `SocketTransport` (BCL, default) + `WebSocketTransport` (opt-in `--ws-port`, RFC 6455 carrier into the same `Conn`) + **epoll/eventfd reactor engine** (opt-in, B16 ADR) | ✅ M2–M4, post-1.0 WS |
 | `src/Bellows/Runtime` | `Server`, `Conn` (rings + writer claim-wake), `MsgBufPool` (native refcounted buffers), `OpsServer` (`/varz`/`/healthz`), `FixedHistogram` (B15) | ✅ M2–M5 |
 | `src/Bellows/Protocol/FrameParser` | NATS text parser — reference/bridge seed (DESIGN §15) | archived M0 |
 | `tools/Bellows.GenGoldens` | regenerates §12 wire vectors | ✅ M1 |
 | `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench/update/stop` — the product binary (fan-out, engines, ops port, SIGTERM drain, self-update, machine lock, **NativeAOT publish**) | ✅ M2–M6, extended M8 |
-| `tools/Bellows.Stress` | hardening harness: `churn` (10 k-conn), `fuzz` (both decoders, seeded), `wire` (socket abuse) | ✅ M6 |
+| `tools/Bellows.Stress` | hardening harness: `churn` (10 k-conn), `fuzz` (both decoders, seeded), `wire` (socket abuse), `wschurn` (WebSocket lifecycle churn) | ✅ M6, post-1.0 `wschurn` |
 | `examples/chat` | ~90-line console chat over the raw client — connect/publish/subscribe/rooms/liveness dogfood | ✅ M8 |
 | `examples/chat-bus` | the same chat on `Bellows.Messaging` — [Message] records + consumers + fluent registration | ✅ P4 |
-| `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** (SUB registration count-gated, waits named — M8) | ✅ 66/66 (28 fixed checks + **2 per golden vector**, so the count moves when the wire does) |
+| `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** (SUB registration count-gated, waits named — M8), **WebSocket lane + TCP↔WS cross fan-out** | ✅ 74/74 on linux-x64 (prior 66 checks untouched + 8 WS checks) |
 | `bench/` | BDN harness + WireBench | ✅ M1 |
 | `docs/BENCHMARKS.md` | M4 bake-off tables (engine matrix, ingest ceilings, gnatsd yardstick, freeze postmortem map) | ✅ M4 |
 | `docs/OPS.md` | deployment: config, systemd, health/metrics semantics, memory bound, drain/failover | ✅ M5 |

@@ -156,6 +156,7 @@ build an alert on it.
 bell serve [--port 4222] [--id NAME] [--token T] [--max-payload N]
            [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N] [--auth-ms N] [--f]
            [--routes h1:p1,h2:p2] [--route-port N] [--route-token T] [--nats-port N]
+           [--ws-port N] [--ws-path /bwp] [--ws-origins o1,o2]
 ```
 
 Precedence is **flag > environment variable > default**, always. There is no config file, by design:
@@ -177,6 +178,9 @@ a container needs only env, and a human debugging at 3 a.m. needs only `--help`.
 | `--route-port` | `BELLOWS_ROUTE_PORT` | `--port + 1` when meshing | route listener |
 | `--route-token` | `BELLOWS_ROUTE_TOKEN` | none | **required with `--routes`** |
 | `--nats-port` | `BELLOWS_NATS_PORT` | `-1` off | NATS text-protocol bridge (§12) |
+| `--ws-port` | `BELLOWS_WS_PORT` | `-1` off | WebSocket lane: BWP frames over RFC 6455 binary messages (`ws://host:port/bwp`, see subsection below) |
+| `--ws-path` | `BELLOWS_WS_PATH` | `/bwp` | HTTP path accepted for WebSocket Upgrade |
+| `--ws-origins` | `BELLOWS_WS_ORIGINS` | empty = any | Comma-separated `Origin` allowlist (CSWSH guard for browser traffic) |
 
 ### The machine lock (this one surprises people)
 
@@ -345,6 +349,7 @@ publish it from a container to a host interface.
 | `enqueue_latency_us` | B15 histogram, µs buckets, `p50`/`p99` | p99 climbing while `pool_outstanding` is 0 ⇒ consumers, not router |
 | `routes_up` / `route_table` / `route_port` | mesh health: `dir`, `up`, `up_ms`, `heartbeat_age_ms`, `interest` per peer | `routes_up` < expected (§10) |
 | `nats_port` / `nats_clients` | bridge listener + attached text clients | `nats_clients` flapping = client-side restarts |
+| `ws_port` / `ws_clients` | WebSocket listener (`0` when off) + attached WS sessions (kept separate from `active_connections`) | `ws_clients` flapping = client/proxy idle timeouts or reconnect loops |
 
 `/healthz` answers `200` normally and `503 draining` during a drain — the right thing to wire to a
 load balancer or a `docker` readiness gate.
@@ -470,6 +475,34 @@ skips with a printed reason if natscli is not installed, so it never fails a bui
 What the bridge does **not** do: headers, JetStream, leafnodes, route discovery, no-responders hints,
 TLS.
 
+### Native WebSocket lane (`--ws-port`, opt-in)
+
+Browsers cannot open raw TCP sockets. With `--ws-port 4225`, `bell` terminates RFC 6455 WebSocket on a
+dedicated port and runs **the exact same BWP session** (`Conn`) over it — not a JSON relay and not a
+different protocol:
+
+```bash
+bell serve --port 4222 --ws-port 4225 --token my-token
+# ws://127.0.0.1:4225/bwp   (path /bwp by default; 'bwp' subprotocol optional)
+```
+
+* Browsers/clients speak **ordinary BWP frames inside WebSocket Binary messages** (BWP byte stream
+  carried opaquely — `docs/PROTOCOL.md` §13). `START.token` carries `--token` auth because browser
+  `new WebSocket(...)` cannot set custom HTTP headers.
+* Subscriptions on WebSocket are ordinary local interest: queue groups, wildcards, request/reply inboxes,
+  `maxPayload` and `SLOW_CONSUMER` closes, M9 mesh forwarding, and `SIGTERM` backlog-first drain
+  (`CLOSE(SHUTDOWN)` before WS Close) all behave identically to TCP.
+* **Dead-server detection in browsers:** `bell` answers client `PING` with `PONG` on WS just like TCP,
+  and (like TCP client lanes) does not push interval PINGs to BWP clients — clients that want dead-peer
+  detection send their own periodic BWP `PING` and close/reconnect when PONG age exceeds
+  `pingIntervalMs × pingMax` (also keeps reverse proxies with 60 s read timeouts from reaping idle tabs).
+* **TLS (`wss://`) and proxies:** `bell` has no native TLS yet (§16). Terminate `wss://` at Caddy/nginx
+  and forward to `ws://127.0.0.1:4225` preserving `Upgrade`/`Connection` headers (see `docs/OPS.md` for
+  an nginx snippet — note nginx's default 60 s `proxy_read_timeout` unless client heartbeats run).
+  Security reminder: `bell` has no per-subject ACLs — anyone holding `--token` can subscribe any subject
+  on any enabled listener, so don't share one production token between public browsers and internal
+  services.
+
 ## 13. Docker
 
 ```bash
@@ -481,7 +514,8 @@ docker compose down
 ```
 
 Facts about the image: ~91 MB, `debian:bookworm-slim` base, single binary at `/usr/local/bin/bell`,
-**non-root** (`uid 10001`), `EXPOSE 4222 4223 4224`, healthcheck is `bell ping`, entrypoint is `bell`
+**non-root** (`uid 10001`), `EXPOSE 4222 4223 4224 4225` (WebSocket lane `4225` off unless `--ws-port 4225`
+or `BELLOWS_WS_PORT=4225` passed; acceptance check `IMG=… bash scripts/docker-ws-check.sh`), healthcheck is `bell ping`, entrypoint is `bell`
 so `docker run bellows:local sub foo` works like the CLI. `--build-arg VERSION=… REVISION=…` stamps
 `bell --version` the same way the release pipeline does.
 
@@ -552,7 +586,9 @@ Not laziness — each is a separate product surface with a written reason in DES
 - **TLS.** Deferred as its own milestone because `SslStream` needs a trim/AOT audit, not a flag. Run the
   mesh and the bridge on a private network until then.
 - **Leafnodes, gateways, route discovery, multi-account, clusterless auto-join.** Static mesh only.
-- **Headers/no-responders on the NATS bridge**, MQTT/WebSockets.
+- **Headers/no-responders on the NATS bridge**, MQTT. (WebSockets shipped post-1.0 as an opt-in native
+  `--ws-port` lane — see §12's WebSocket subsection and `docs/PROTOCOL.md` §13. Native TLS `wss://` is
+  still absent; terminate `wss://` at an edge proxy.)
 - **Adaptive heartbeats.** Fixed interval × miss count, on both client and route lanes.
 - **Metrics exporters.** `/varz` is the interface; scrape or poll it and map it yourself.
 

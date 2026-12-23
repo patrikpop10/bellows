@@ -117,6 +117,10 @@ Threading/fence rules for contributors: **`docs/MEMORY-MODEL.md`**.
 
 ## 4. Embedding the server (tests, exotic hosts)
 
+`ServerConfig` also exposes `WsPort` (`-1` off by default, `0` ephemeral), `WsPath` (default `"/bwp"`),
+`WsAllowedOrigins` and `WsSendTimeoutMs`; when enabled, read the bound port from `server.WsEndpoint`.
+WebSocket clients speak ordinary BWP frames over WebSocket Binary messages (`docs/PROTOCOL.md` §13).
+
 ```csharp
 using Bellows.Runtime;
 var server = new Server(new ServerConfig

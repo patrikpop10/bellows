@@ -70,10 +70,11 @@ RUN chmod 0755 /usr/local/bin/bell && bell --version
 USER bell
 WORKDIR /var/lib/bellows
 
-# 4222 clients (BWP), 4223 route mesh (--route-port default is client+1), 4224 NATS bridge.
+# 4222 clients (BWP), 4223 route mesh (--route-port default is client+1), 4224 NATS bridge,
+# 4225 WebSocket (opt-in via --ws-port 4225 / BELLOWS_WS_PORT=4225 — off by default like the bridge).
 # The ops endpoint is opt-in and unlisted here: it is a debug surface, not something to publish
 # blindly from a container host (DESIGN §12 posture).
-EXPOSE 4222 4223 4224
+EXPOSE 4222 4223 4224 4225
 
 ENV BELLOWS_ID=bellows-docker \
     BELLOWS_PORT=4222

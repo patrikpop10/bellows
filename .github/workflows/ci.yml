@@ -223,3 +223,69 @@ jobs:
         run: dotnet publish tests/Bellows.Messaging.AotSmoke -c Release -r ${{ matrix.rid }}
       - name: Run smoke
         run: ./tests/Bellows.Messaging.AotSmoke/bin/Release/net11.0/${{ matrix.rid }}/publish/Bellows.Messaging.AotSmoke${{ matrix.os == 'windows-2022' && '.exe' || '' }}
+
+  # post-1.0 native WebSocket lane — ADDITIVE jobs (all jobs above are unchanged).
+  ws-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: dotnet build Bellows.slnx -c Release
+      - name: "Linux — ws-check.sh on JIT bell + wschurn (bcl & epoll)"
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash scripts/ws-check.sh
+          dotnet run --project tools/Bellows.Stress -c Release --no-build -- wschurn --conns 200 --cycles 4
+          dotnet run --project tools/Bellows.Stress -c Release --no-build -- wschurn --conns 200 --cycles 4 --engine epoll
+      - name: "Linux — NativeAOT bell: ws-check.sh + ldd footprint guard"
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang
+          dotnet publish tools/Bellows.Cli -c Release -r linux-x64
+          AOT=./tools/Bellows.Cli/bin/Release/net11.0/linux-x64/publish/Bellows.Cli
+          ldd "$AOT" | tee ldd.txt
+          if grep -E 'libstdc\+\+|libicu|libssl' ldd.txt; then echo "unexpected native library dependency"; exit 1; fi
+          BELL_BIN="$AOT" bash scripts/ws-check.sh
+      - name: "Windows — ws-check.mjs against real bell serve (cross-transport TCP <-> WS)"
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          DLL=tools/Bellows.Cli/bin/Release/net11.0/Bellows.Cli.dll
+          TOK=win-ws-tok
+          TMPDIR=/tmp/ws-ci-tmp dotnet "$DLL" serve --port 14272 --ws-port 14275 --token "$TOK" > bell-ws.log 2>&1 &
+          PID=$!
+          cleanup() { taskkill //PID $PID //T //F >/dev/null 2>&1 || kill -KILL $PID 2>/dev/null || true; cat bell-ws.log; }
+          trap cleanup EXIT
+          node -e '
+            const net = require("net");
+            const t0 = Date.now();
+            const tick = () => {
+              const s = net.connect({ host: "127.0.0.1", port: 14275 });
+              s.once("connect", () => { s.destroy(); process.exit(0); });
+              s.once("error", () => { if (Date.now() - t0 > 20000) process.exit(1); setTimeout(tick, 150); });
+            };
+            tick();
+          '
+          BELL_WS_PORT=14275 BELL_TCP_PORT=14272 BELL_TOKEN="$TOK" node scripts/ws-check.mjs
+
+  docker-ws-image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --platform linux/amd64 -t bellows:ci-ws --build-arg VERSION=0.0.0-ci --build-arg REVISION=${GITHUB_SHA:0:7} .
+      - name: Container WebSocket acceptance
+        run: bash scripts/docker-ws-check.sh
+        env:
+          IMG: bellows:ci-ws

@@ -98,9 +98,12 @@ void PrintUsage()
                       [--routes h1:p1,h2:p2] [--route-port N] [--route-token T]
                       (M9 mesh: --routes dials peers as routes; --route-token is REQUIRED with it,
                        --route-port defaults to --port+1, and every node needs a distinct --id)
-          bell serve  ... [--nats-port 4223]
+          bell serve  ... [--nats-port 4224]
                       (post-1.0 bridge: accepts NATS text clients -- nats.go, natscli -- on that port,
                        sharing subjects, queue groups and the mesh with BWP clients; no headers yet)
+          bell serve  ... [--ws-port 4225] [--ws-path /bwp] [--ws-origins o1,o2]
+                      (post-1.0 WebSocket lane: browsers/clients speak BWP frames over RFC 6455
+                       binary messages on ws://host:4225/bwp (subprotocol 'bwp' optional); off by default)
           bell sub    SUBJECT [--queue Q] [--count N] [--url host:port] [--token T]
           bell pub    SUBJECT [MESSAGE] [--reply R] [--url host:port] [--token T]
           bell req    SUBJECT [MESSAGE] [--url host:port] [--token T]
@@ -181,6 +184,11 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
         RoutePort = int.TryParse(Flag("route-port", "BELLOWS_ROUTE_PORT"), out int rp) ? rp : -1,
         // post-1.0 NATS ingest bridge: nats.go/natscli clients on their own port. Off unless asked for.
         NatsPort = int.TryParse(Flag("nats-port", "BELLOWS_NATS_PORT"), out int np) ? np : -1,
+        // post-1.0 native WebSocket lane: BWP frames over RFC 6455 binary messages. Off unless asked for.
+        WsPort = int.TryParse(Flag("ws-port", "BELLOWS_WS_PORT"), out int wsp) ? wsp : -1,
+        WsPath = Flag("ws-path", "BELLOWS_WS_PATH") ?? "/bwp",
+        WsAllowedOrigins = (Flag("ws-origins", "BELLOWS_WS_ORIGINS") ?? "")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
     };
     if (routes.Length > 0 && Flag("id", "BELLOWS_ID") is null)
         Console.Error.WriteLine($"bell serve: mesh needs distinct --id per node (link ownership); using '{cfg.ServerId}'");
@@ -261,7 +269,8 @@ async Task<int> ServeAsync(Dictionary<string, string?> o)
         Console.WriteLine($"bell serve: {cfg.ServerId} on :{server.Port} (BWP v0)" +
             (cfg.OpsPort >= 0 ? $" ops :{server.OpsHttpPort}" : "") +
             (server.RouteEndpoint > 0 ? $" routes :{server.RouteEndpoint}" : "") +
-            (server.NatsEndpoint > 0 ? $" nats :{server.NatsEndpoint}" : ""));
+            (server.NatsEndpoint > 0 ? $" nats :{server.NatsEndpoint}" : "") +
+            (server.WsEndpoint > 0 ? $" ws :{server.WsEndpoint}" : ""));
 
         var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.TrySetResult(); };

@@ -188,8 +188,145 @@ if (Anvil.Interop.Os.IsLinux)
     Check(true, "reactor stop joins workers");
 }
 
+// 10. post-1.0 WebSocket lane under NativeAOT: RFC 6455 upgrade + BWP handshake + cross-transport
+// fan-out (WS <-> TCP) + PING/PONG + clean teardown with pool quiescence. Ephemeral ports only.
+{
+    await WsSmokeSectionAsync();
+}
+
 Console.WriteLine($"AotSmoke: {checks - failures}/{checks} checks passed");
 return failures == 0 ? 0 : 1;
+
+
+// (BinWriter is a ref struct — each encoder is its own synchronous method, never a lambda param.)
+
+async Task WsSmokeSectionAsync()
+{
+    var wsServer = new Bellows.Runtime.Server(new Bellows.Runtime.ServerConfig
+    {
+        Port = 0, WsPort = 0, AuthTimeoutMs = 10_000,
+    });
+    await wsServer.StartAsync(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+    await using (wsServer)
+    {
+        System.Net.WebSockets.ClientWebSocket? cws = new();
+        try
+        {
+            cws.Options.AddSubProtocol("bwp");
+            await cws.ConnectAsync(new System.Uri($"ws://127.0.0.1:{wsServer.WsEndpoint}/bwp"), System.Threading.CancellationToken.None).WaitAsync(System.TimeSpan.FromSeconds(15));
+            Check(cws.State == System.Net.WebSockets.WebSocketState.Open, "AOT WS: HTTP Upgrade open");
+
+            byte[] buf = new byte[8192];
+            async Task<(Bellows.Protocol.Wire.FrameKind Kind, byte[] Body)?> NextFrameAsync()
+            {
+                int have = 0;
+                using var cts = new System.Threading.CancellationTokenSource(System.TimeSpan.FromSeconds(15));
+                while (!cts.IsCancellationRequested)
+                {
+                    if (have >= 8)
+                    {
+                        var o = Bellows.Protocol.Wire.FrameReader.TryParse(buf.AsSpan(0, have),
+                            Bellows.Protocol.Wire.FrameLimits.Default, out var f, out int consumed, out _);
+                        if (o == Bellows.Protocol.Wire.FrameOutcome.Ok)
+                        {
+                            byte[] b = f.Body.ToArray();
+                            Array.Copy(buf, consumed, buf, 0, have - consumed);
+                            have -= consumed;
+                            return (f.Kind, b);
+                        }
+                    }
+                    var r = await cws.ReceiveAsync(buf.AsMemory(have, buf.Length - have), cts.Token);
+                    if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) return null;
+                    have += r.Count;
+                }
+                return null;
+            }
+
+            async Task SendFrameAsync(byte[] frame) =>
+                await cws.SendAsync(frame.AsMemory(), System.Net.WebSockets.WebSocketMessageType.Binary, true, System.Threading.CancellationToken.None);
+
+            var hello = await NextFrameAsync();
+            Check(hello is { Kind: Bellows.Protocol.Wire.FrameKind.Hello }, "AOT WS: HELLO is first BWP frame");
+            Check(cws.SubProtocol == "bwp", "AOT WS: subprotocol bwp negotiated");
+
+            await SendFrameAsync(WsEncStart());
+            var welcome = await NextFrameAsync();
+            Check(welcome is { Kind: Bellows.Protocol.Wire.FrameKind.Welcome }, "AOT WS: START -> WELCOME");
+
+            await SendFrameAsync(WsEncSub(1, "aot.ws.*"));
+            Check(await RegisteredAsync(wsServer, 1, 20_000), "AOT WS: SUB registered (count gate)");
+
+            var ep = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, wsServer.Port);
+            await using (var tcpPub = await Bellows.Client.BellowsClient.ConnectAsync(ep, new Bellows.Client.ClientOptions()))
+            {
+                tcpPub.Publish("aot.ws.x", "cross-tcp-to-ws"u8);
+                var got = await NextFrameAsync();
+                bool ok = false;
+                if (got is { Kind: Bellows.Protocol.Wire.FrameKind.Deliver })
+                {
+                    var d = Bellows.Protocol.Wire.Frames.ReadDeliver(got.Value.Body);
+                    ok = d.Payload.SequenceEqual("cross-tcp-to-ws"u8);
+                }
+                Check(ok, "AOT WS: TCP publish delivered over WebSocket");
+            }
+
+            await SendFrameAsync(WsEncPing(0x0123456789abcdefUL));
+            var pong = await NextFrameAsync();
+            bool pongOk = pong is { Kind: Bellows.Protocol.Wire.FrameKind.Pong } &&
+                          Bellows.Protocol.Wire.Frames.ReadPing(pong.Value.Body) == 0x0123456789abcdefUL;
+            Check(pongOk, "AOT WS: BWP PING/PONG opaque echo");
+
+            await SendFrameAsync(WsEncClose());
+            try { await cws.CloseOutputAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "done", System.Threading.CancellationToken.None); } catch { }
+            cws.Dispose();
+            cws = null;
+        }
+        catch (Exception ex)
+        {
+            Check(false, "AOT WS: exception " + ex.GetType().Name + " " + ex.Message);
+        }
+        finally
+        {
+            cws?.Dispose();
+        }
+        await wsServer.StopAsync();
+        Check(wsServer.WsConnections == 0 && wsServer.Pool.Outstanding == 0, "AOT WS: clean stop, pool quiesced");
+    }
+}
+
+static byte[] WsEncStart()
+{
+    byte[] b = new byte[128];
+    var w = new Anvil.IO.BinWriter(b);
+    Bellows.Protocol.Wire.Frames.WriteStart(ref w, Bellows.Protocol.Wire.Caps.None, "aot-ws"u8, [], [], []);
+    return b[..(int)w.Position];
+}
+
+static byte[] WsEncSub(uint sid, string subject)
+{
+    byte[] b = new byte[128];
+    var w = new Anvil.IO.BinWriter(b);
+    Bellows.Protocol.Wire.Frames.WriteSub(ref w, sid,
+        Bellows.Protocol.Wire.SubjectRef.OfInline(System.Text.Encoding.UTF8.GetBytes(subject)),
+        Bellows.Protocol.Wire.SubjectRef.None);
+    return b[..(int)w.Position];
+}
+
+static byte[] WsEncPing(ulong opaque)
+{
+    byte[] b = new byte[32];
+    var w = new Anvil.IO.BinWriter(b);
+    Bellows.Protocol.Wire.Frames.WritePingPong(ref w, Bellows.Protocol.Wire.FrameKind.Ping, opaque);
+    return b[..(int)w.Position];
+}
+
+static byte[] WsEncClose()
+{
+    byte[] b = new byte[32];
+    var w = new Anvil.IO.BinWriter(b);
+    Bellows.Protocol.Wire.Frames.WriteClose(ref w, Bellows.Protocol.Wire.CloseReason.Normal, "done"u8);
+    return b[..(int)w.Position];
+}
 
 void Expect(string text, FrameKind kind)
 {

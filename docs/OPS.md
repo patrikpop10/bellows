@@ -8,6 +8,7 @@ below is the complete operator surface of `bell serve`.
 ```bash
 bell serve [--port 4222] [--token T] [--id NAME] [--max-payload N]
            [--engine bcl|epoll] [--workers N] [--pin] [--ops-port N]
+           [--ws-port N] [--ws-path /bwp] [--ws-origins o1,o2]
 ```
 
 Configuration precedence: **flag > env > default**. Env names: `BELLOWS_PORT`, `BELLOWS_TOKEN`,
@@ -118,10 +119,37 @@ StringBuilder):
 | `pool_outstanding`, `pool_chunk_bytes`, `native_live_blocks` | native memory canaries — `outstanding` returns to ~0 when traffic stops; sustained growth = report |
 | `enqueue_latency_us` | B15 histogram (bucket µs upper edges, counts, `p50_us`, `p99_us`) over the fan-out enqueue path, both engines |
 | `delivery_window`, `max_pending_bytes` | the two per-conn backpressure limits (§4) |
+| `ws_port`, `ws_clients` | native WebSocket listener (`0` when off) and attached WS sessions (separate from `active_connections`, appended after `max_pending_bytes` so existing field positions are unchanged) |
 | `draining`, `ops_requests` | lifecycle, ops self-counters |
 
 Scrape cheaply: responses are built on demand; the ops accept loop cannot apply back-pressure
 to the data plane (separate socket, cold path, time-boxed).
+
+### WebSocket listener & TLS reverse proxy (`wss://` behind nginx/Caddy)
+
+`--ws-port` is off unless set (`BELLOWS_WS_PORT`). In Docker publish `4225` only when you pass
+`--ws-port 4225` (`docker run -p 4222:4222 -p 4225:4225 <img> serve --ws-port 4225`).
+
+`bell` has no native TLS (`SslStream` trim/AOT audit still pending, DESIGN §12). For `wss://` put Caddy
+or nginx in front on 443:
+
+```nginx
+location /bwp {
+    proxy_pass http://127.0.0.1:4225;           # matches --ws-port 4225 (and --ws-path /bwp)
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 3600s;                   # avoid 60 s default killing quiet tabs
+    proxy_send_timeout 3600s;
+}
+```
+
+Caddy handles WebSocket Upgrade headers automatically (`reverse_proxy /bwp 127.0.0.1:4225`). Put
+`--token` on `bell serve` (browsers present it in BWP `START.token`) and set `--ws-origins https://your.app`
+when the browser origin is fixed, so cross-site scripts without the token are rejected twice. Note
+`START` token is visible to the broker and to your TLS endpoint in cleartext after TLS termination —
+normal `wss://` proxy trust boundary.
 
 ## 4. Memory is computable before you start it (B10)
 

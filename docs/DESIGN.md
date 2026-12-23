@@ -39,7 +39,8 @@ and **queue groups** (load-balanced delivery). Request/reply comes for free from
 - **Leafnodes / gateways / adaptive heartbeats / $SYS telemetry streams** — stay out even of the
   near roadmap. Core **route clustering moves into scope with M9** (change note §15): static mesh,
   at-most-once, one account — NATS-core semantics, not the platform menu.
-- **TLS, MQTT, WebSockets, $SYS telemetry streams, adaptive heartbeats, no-responders hints**.
+- **TLS, MQTT, $SYS telemetry streams, adaptive heartbeats, no-responders hints**. (WebSockets was on
+  this v1 non-goals list; it shipped post-1.0 as an opt-in native `--ws-port` lane — §26.)
 
 ### Why a native binary protocol (comparable, not compatible)
 
@@ -229,7 +230,8 @@ addendum for the reactor lands before merge, toolkit-style.)
 Deferred to post-1.0, in order of leverage: **NATS ingest bridge** (revives the retained M0 text parser —
 nats.go clients publishing into Bellows), TLS (`SslStream`, trim audit needed), `MPUB` batching cap,
 `$SYS`-style telemetry, JetStream-lite (segmented log via `Anvil.IO.MemoryMap` —
-natural but a different product), WebSockets/MQTT. (Cluster hooks — previously listed here — moved into
+natural but a different product), MQTT. (WebSockets moved out of this deferred list and shipped
+post-1.0 as native `--ws-port` — §26. Cluster hooks — previously listed here — moved into
 scope with M9.)
 
 ---
@@ -1027,3 +1029,100 @@ dedupe covers 64 concurrent links, `MPUB`-style route batching is not implemente
 carries inline refs, so per-message bytes are higher than the alias path could be), route traffic is
 unencrypted per §12's v1 posture, and post-1.0 items (leafnodes/gateways, route discovery, cross-cluster)
 remain out.
+
+## 26. Post-1.0 native WebSocket lane (design-change note, 2026-12-23)
+
+**Decision.** WebSockets were deferred in §1/§7 not because of BWP framing, but to keep browser support
+from dragging a second session stack or ASP.NET/Kestrel into a 1-file NativeAOT broker. BWP is already
+a length-prefixed byte stream with `Conn` behind `IConnTransport`, so the browser transport needed
+only a carrier adapter — never a second protocol or session class.
+
+What shipped (off by default, `ServerConfig.WsPort = -1` / `--ws-port` / `BELLOWS_WS_PORT`):
+
+- **Dedicated port** (`4225` convention), same precedent as routes and the NATS bridge: HTTP Upgrade
+  lives on its own socket so TCP BWP keeps "HELLO first, zero port sniffing". `Server.StartWebSockets()`
+  runs before the engine branch and uses the BCL transport lane on **both** `bcl` and `epoll` servers,
+  producing ordinary `Conn` sessions registered in `Router`. Auth (`START.token`), aliases, queue
+  groups, `MaxSubscriptions`, `MaxPayload`, slow-consumer `CLOSE`, mesh `RSUB`/`RUNSUB` interest and
+  M5 `DrainAsync` backlog-then-`CLOSE(Shutdown)` run **without a single `if (ws)` branch in `Conn` or
+  `Router`** — that's what "reuses `Conn`" buys and why cross-transport tests exercise it directly.
+- **RFC 6455 without ASP.NET or Pipelines.** `WebSocketUpgrade` hand-rolls HTTP/1.1 Upgrade (8 KiB header
+  cap, Origin allowlist via `--ws-origins`, optional `bwp` subprotocol, compression never negotiated,
+  `PushbackStream` preserves over-read bytes for `ManagedWebSocket`), then calls .NET's BCL
+  `WebSocket.CreateFromStream(stream, options)` (`IsServer = true`, `KeepAliveInterval = Zero` — no
+  double-pinging at WS layer while BWP `PING`/`PONG` stays end-to-end). Adds **zero** package references
+  and **zero** FrameworkReferences. Measured on this box: NativeAOT `bell` 7,875,952 → 8,050,864 bytes
+  (+171 KiB, +2.2 %); `ldd` still `libc`/`libm` only; container image ~91 MB (`docker-check.sh` unchanged).
+- **Stream adaptation & error taxonomy.** `WebSocketTransport : IConnTransport` ignores WS message
+  boundaries on receive (stream bytes straight into `Conn`'s `ByteRing`) and emits one complete Binary
+  message per `IConnTransport.SendAsync` (so BWP frames are never split across server WS messages).
+  Text WS frames are closed with WS `1003`, never fed to BWP. Three `ManagedWebSocket` facts drove
+  careful code, all covered by tests:
+  1. `Socket.Close(0)` is `LingerOption(0)` = **TCP RST**. Using it on normal close discarded queued BWP
+     `CLOSE` bytes and produced client `EOFUnexpected`. Now `ShutdownSend()` synchronously sends WS
+     `CloseOutput(1000)` then `Socket.Shutdown(Send)` (TCP FIN after BWP CLOSE + WS Close), and
+     `DisposeAsync` runs only after both `Conn` tasks join and never uses `Close(0)`. `Close(0)` stays
+     only on explicit `Abort()`, matching `SocketTransport.Abort`.
+  2. `ManagedWebSocket.ReceiveAsync` **aborts the whole WebSocket** if cancelled through its
+     `CancellationToken`. Passing `Conn`'s pre-WELCOME `authCts` token into it killed the socket before
+     `CLOSE(AuthTimeout)` could be sent. Post-WELCOME reads pass `CancellationToken.None`; pre-WELCOME
+     cancellable reads race an uncancellable `_ws.ReceiveAsync` into a transport-owned `_scratch`
+     buffer against `Task.Delay(∞, ct)` — on timeout `Conn` gets its `OperationCanceledException` while
+     `_ws` stays Open for `CLOSE(AuthTimeout)`. Abandoned read writes only `_scratch` and has its fault
+     observed before socket close unblocks it.
+  3. `ManagedWebSocket` forbids overlapping sends (`SendCloseSync` bypasses `Conn._sendLock`). All sends
+     serialize on a transport-owned `SemaphoreSlim` with a bounded send budget (`WsSendTimeoutMs`),
+     and sends are single-outstanding per peer so slow browsers cannot stall broker teardown.
+- **Pool & ring lifecycle (MEMORY-MODEL rules).** WS `Conn`s are tracked with their `Session` tasks
+  (`Task.WhenAll(reader, writer)`), removed from `Router` exactly once (`Interlocked` guard) **before**
+  native teardown, and `DisposeNative()` only after task joins. Delivery-ring disposal
+  (`RetireDelivery`) stays with `Router`'s sweeper: on `EpollReactor` (where BCL `StartAsync` doesn't
+  start `_sweeper`) the WS lane starts its own `SweepLoopAsync` on its own token and joins it in
+  `StopWebSocketsAsync` before `Router.DisposeRetired`/`Pool.Dispose()`. `/varz` gains `ws_port` and
+  `ws_clients` appended **after** `max_pending_bytes`, leaving every prior byte and `active_connections`
+  semantics unchanged.
+- **Liveness boundary.** Like TCP BWP client conns, `bell` answers client `PING` and does not run an
+  interval PING sender to BWP clients (`Conn` never grew a client PING loop). Clients (including future
+  `bellows-ts` browser builds) run client-side `PING` timers measuring PONG age against
+  `pingIntervalMs × pingMax`. Native TLS (`wss://` directly on `bell`) remains deferred (`SslStream`
+  audit); `wss://` terminates at a TLS reverse proxy (OPS.md).
+
+Gates: 25 new xUnit cases in `tests/Bellows.Tests/Runtime/WebSocketTests.cs` (BCL + epoll rows, cross-
+transport fan-out/queue groups/req-rep, fragmentation/coalescing, negative-control `protocol_error_closes`
+checks, clean RST/abort/text-1003 close paths, slow-consumer close + pool quiescence, drain backlog +
+`CLOSE(Shutdown)`, 30-round mid-flow abort churn with `NativeBlock.LiveBlocks` canary, mesh interest
+announce + abrupt-drop retraction). `Bellows.AotSmoke` extended **additively** (66 existing checks
+untouched + 8 WS checks = 74/74 under NativeAOT). `scripts/ws-check.sh` / `.mjs` (zero npm deps) test real
+`bell` processes on WS+TCP with PING/PONG registration barriers and SIGTERM drain rc=0 on JIT and AOT;
+`scripts/docker-ws-check.sh` tests container WS + TCP from host. CI jobs `ws-check` and `docker-ws-image`
+are **additive** — all pre-existing jobs and `release.yml` unchanged.
+
+### Burst-rollover native buffer leak found by the WS slow-consumer tests (fixed here)
+
+Writing the WS slow-consumer regression test surfaced a rare pre-existing `MsgBufPool` reference leak
+that TCP tests did not trip reliably: **25 WebSocket tests initially failed ~60% of repeated runs with
+`pool_outstanding=1` long after `ws_clients=0`, `subscriptions=0` and `Router` `_retiring` were drained.**
+A native chunk scan showed the surviving block was a `DELIVER` buffer with `hdr[1] (refs) == 1`, already
+removed from `_delivery` (so neither writer cleanup nor `RetireDelivery` could find it).
+
+Root cause in `Conn.DrainBurstAsync` (and the identical burst loops in `Route.DrainBurstAsync` and
+`NatsConn.DrainBurstAsync`): the loop condition `Dequeue(out ptr)` removes the next handle at loop
+start, then on burst-buffer rollover (`used + len > buf.Length`) runs `await SendBatchAsync(buf, used)`
+**before** `_pool.Release(ptr)`. If `SendBatchAsync` throws because the peer closed/aborted or the send
+timed out, `finally` returns only the staging array — the already-dequeued `ptr` leaks with one reference.
+With 16,422-byte deliveries in a 256 KiB burst buffer, rollover lands on frame 16 — matching the single
+leaked `cap=32752` block found on every failure. WS hit it often because `WebSocketTransport` fails sends
+promptly on closed/shutdown peer state rather than absorbing another megabyte into TCP kernel buffers.
+
+Fix (all three `DrainBurstAsync` loops, `Conn.cs` / `Route.cs` / `NatsConn.cs`): release `ptr` in a
+per-iteration `finally` while keeping `_pendingBytes`/`BytesOut` updates on the copied path — zero
+allocations and unchanged non-throwing accounting. Verified after fix: `SlowConsumer_OverWs` 15/15 runs
+green (previously failing ~60%), full WS suite 25/25 green 8/8 runs in a row (~12 s/run, zero pool-wait
+timeouts). Full C# regression: core **206/206 ×3** on Linux (all 181 baseline test names present and
+passing in TRX inventory diff), messaging **48/48 ×3** (all 48 baseline names passing), `AotSmoke`
+74/74 NativeAOT, messaging AOT smoke 10/10, fuzz 2 M PASS, wire/churn/mesh-check PASS, Docker acceptance
+(`docker-check.sh` unmodified and `docker-ws-check.sh` new) PASS. Portability matrix run locally
+with stale cache moved aside: **43 cells, 0 failures**, fresh `AotSmoke` 74/74 on native and qemu-masked
+Nehalem/Haswell cells, below-floor rc=134 refusals intact; NativeAOT `bell` still `libc`/`libm` only and
+SIGTERM drain rc=0. NativeAOT WS also asserts wire
+`CLOSE(SlowConsumer=8)` reaches a stalled browser before close — not a bare TCP RST.

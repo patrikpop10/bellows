@@ -160,7 +160,11 @@ internal sealed class OpsServer : IAsyncDisposable
         Jv("rss_bytes", RssBytes().ToString());
         sb.Append("\"enqueue_latency_us\":").Append(_server.HistEnqueue.ToJson()).Append(',');
         sb.Append("\"delivery_window\":").Append(_server.Config.MaxPendingMsgs.ToString()).Append(',');
-        sb.Append("\"max_pending_bytes\":").Append(_server.Config.MaxPendingBytes.ToString());
+        sb.Append("\"max_pending_bytes\":").Append(_server.Config.MaxPendingBytes.ToString()).Append(',');
+        // post-1.0 WebSocket lane: appended after existing fields so every prior byte/offset of /varz
+        // (soak.sh field extraction, OpsTests Contains checks, dashboards) is untouched.
+        sb.Append("\"ws_port\":").Append(_server.WsEndpoint.ToString()).Append(',');
+        sb.Append("\"ws_clients\":").Append(_server.WsConnections.ToString());
         sb.Append('}');
         return sb.ToString();
 
