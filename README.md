@@ -41,7 +41,15 @@ clients and cross the M9 mesh in both directions. Verified with raw-socket tests
 **Docker support** (`Dockerfile`, `docker-compose.yml`, acceptance scripts). Post-1.0 native
 **WebSocket lane** ✅ — opt-in `--ws-port` serves native BWP frames over RFC 6455 binary messages using
 the exact same `Conn` sessions (browsers can speak BWP directly to `bell`, auth/drain/queue groups/mesh
-included; `docs/PROTOCOL.md` §13, DESIGN §26). Next: TLS, `MPUB`, JetStream-lite — DESIGN §7 tail. Open
+included; `docs/PROTOCOL.md` §13, DESIGN §26). **Bellows Streams** ✅ — durable-log sidecar `bstreams`
+(M2.0–M2.6) sits beside the unchanged stateless broker: segmented `MemoryMap` log with CRC recovery,
+confirmed `$STREAM.PUB`, pull + push consumers (`ackPolicy: explicit|none`), C# `StreamsClient` +
+`bellows-ts/streams`, full `bstreams` CLI, NativeAOT smoke, `scripts/streams-check.sh` and a separate
+`bstreams-v*` release workflow (`docs/STREAMS.md`; user guide `docs/USAGE.md` §8). `bstreams` artifacts
+are separate from the broker release (`bell` v0.2.0 assets do not contain them; tag `bstreams-v*` to
+publish). `bellows-draw` replays boards with zero peers online from the Streams disk log
+(`bellows-draw/streams.json` + browser auto-detect). Next: TLS, `MPUB` — DESIGN §7 tail (durable
+streams are the separate sidecar product, not broker disk state). Open
 non-code items: M6's 12-h soak still needs one uninterrupted powered window (`scripts/soak.sh`,
 harness hardened and validated in M9), and M9's named gaps in `docs/PORTABILITY.md`-style honesty:
 real-AVX-512 hardware for the v4-positive cell, and a multi-host mesh run (the suite proves a 3-node
@@ -54,10 +62,16 @@ troubleshooting, including the nuances that are hard to infer from a reference d
 
 ```bash
 dotnet build Bellows.slnx -c Release
-dotnet test tests/Bellows.Tests -c Release            # 206 tests on Linux (both engines; epoll rows Linux-only)
+dotnet test tests/Bellows.Tests -c Release            # 211 tests on Linux (both engines; epoll rows Linux-only)
 dotnet test tests/Bellows.Messaging.Tests -c Release  # 48 tests, typed bus over the raw client
+dotnet test tests/Bellows.Streams.Tests -c Release    # 124 Streams tests (storage/config/API/SDK/push)
 dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64 && \
   ./tests/Bellows.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.AotSmoke   # 74/74 incl. epoll + native WS engine
+dotnet publish tests/Bellows.Streams.AotSmoke -c Release -r linux-x64 && \
+  ./tests/Bellows.Streams.AotSmoke/bin/Release/net11.0/linux-x64/publish/Bellows.Streams.AotSmoke   # 25/25 Streams AOT
+# real AOT processes: bell + bstreams loop-prevention, kill -9 zero-loss, push flow-control, drain:
+dotnet publish tools/Bellows.Cli -c Release -r linux-x64 && dotnet publish tools/Bellows.Streams -c Release -r linux-x64 && \
+  bash scripts/streams-check.sh                                                      # 20/20 checks
 ```
 
 ### Installing on a fresh machine (no build)
@@ -141,6 +155,80 @@ await client.close();
   client-side heartbeat `PING`s and closes/reconnects on missing `PONG` (`HEARTBEAT_MISSED`).
 - Full details, wire binding and client interop: `docs/USAGE.md` §7 and `docs/PROTOCOL.md` §13.
 
+## Streams sidecar (`bstreams`)
+
+`bell` stays 100% stateless/zero-disk. Durable history, replay and acknowledged consumers live in the
+in-repo **Bellows Streams** sidecar (contract: [`docs/STREAMS.md`](docs/STREAMS.md); guide:
+[`docs/USAGE.md` §8](docs/USAGE.md#8-bellows-streams-sidecar-bstreams)):
+
+```
+browser / publisher ──BWP──▶ bell serve ──BWP (TCP)──▶ bstreams serve
+                                   ▲                      │  segmented MemoryMap log on local disk
+                                   └──── consumers ◀──────┘  ($STREAM.INFO/CONSUMER.*/PUB/ACK)
+```
+
+No changes to `bell`'s frame protocol or routing; no changes to Anvil. `bstreams` is its own NativeAOT
+binary (`tools/Bellows.Streams`, `<PublishAot>true</PublishAot>`, `<AssemblyName>bstreams</AssemblyName>`):
+
+```bash
+# 1. a broker (same one as above)
+bell serve --port 4222 --ws-port 4225
+
+# 2. the sidecar, recording the configured streams into a local data directory
+dotnet publish tools/Bellows.Streams -c Release -r linux-x64     # -> publish/bstreams
+./tools/Bellows.Streams/bin/Release/net11.0/linux-x64/publish/bstreams serve \
+  --data ./bstreams-data --connect 127.0.0.1:4222 --config streams.json [--api-token T]
+
+# 3. inspect / publish / tail
+bstreams info --connect 127.0.0.1:4222
+bstreams pub  --connect 127.0.0.1:4222 --stream DRAW --subject draw.abc.events --payload '...' --sync   # prints seq
+bstreams pub  --connect 127.0.0.1:4222 --subject raw.subject --payload hi                                # raw broker lane
+bstreams tail --connect 127.0.0.1:4222 --stream DRAW --filter 'draw.abc.events' --start last
+```
+
+`streams.json` (see root `bellows-draw/streams.json` for a working example):
+
+```jsonc
+{
+  "apiPrefix": "$STREAM.",
+  "segmentBytes": 67108864,   // 64 MiB default, 8-aligned, max 1 GiB
+  "syncMs": 50,               // group-commit msync+fsync barrel
+  "streams": [
+    { "name": "DRAW", "subjects": ["draw.*.events"], "maxSegments": 64, "maxBytes": 536870912 }
+  ]
+}
+```
+
+- Six fixed control subjects under `apiPrefix`: `$STREAM.INFO` (JSON), `$STREAM.CONSUMER.CREATE` /
+  `DELETE` (JSON), `$STREAM.CONSUMER.FETCH` (binary, or JSON when the body starts with `{`),
+  `$STREAM.PUB` (binary confirmed publish with `seq` + optional `sync` and bounded `msgId` dedupe),
+  `$STREAM.ACK` (fixed binary ack/nack subject; also push `DELIVER.replyTo`). Optional `--api-token`
+  is checked constant-time on mutating/admin endpoints (`INFO` is open).
+- Pull consumers: durable cursor + serial lease, cumulative `ackSeq` piggyback, `filterSubject`,
+  long-poll `expiresMs` on append signals, lease-expiry/NACK redelivery (`Redelivered` flag).
+- Push consumers: log-only FIFO pumps with bounded `maxInFlight`/`maxInFlightBytes`, redelivery
+  timer (`attempts`, optional `maxDeliveries` park), `ackPolicy: none` at-most-once, debounced durable
+  `ackFloor`, ephemeral consumers memory-only (no `.json`/`.cur` files, inactivity reaped).
+- **Honest semantics:** broker ingress is at-most-once (gap markers on reconnect + counters), the
+  mmap log survives crash/`kill -9` (CRC scan recovery), consumer delivery is at-least-once.
+  `>` streams skip `apiPrefix`/`_INBOX.`/`$SYS.` (no self-ingest loop); subject patterns are validated
+  pairwise non-overlapping within a stream.
+- **C# SDK** (`src/Bellows.Streams.Client`, `StreamsClient`): one persistent muxed inbox
+  (`_INBOX.streams.<hex>`) + `requestId` correlation and inline server replies — no per-request REG
+  alias burn. `InfoAsync`, `CreateConsumerAsync`, `DeleteConsumerAsync`, `PublishAsync`, `FetchAsync`,
+  `AckAsync`/`NackAsync`, `SubscribePush` (auto-ack after handler completion / nack on throw), and
+  `ConsumeAsync` auto-ack long-poll iterator.
+- **TypeScript/browser SDK** (`bellows-ts/streams` subpath): pure `DataView` codecs byte-compatible
+  with the C# control plane; `StreamsClient` wrapping `BellowsClient` with `info`, `createConsumer`,
+  `deleteConsumer`, `publish`, `fetch`, `ack`/`nack`, `subscribePush`
+  (`Promise.resolve(handler(env)).then(ack, nack)`), `consume` async generator, and `apiToken`/`apiPrefix`.
+- Tests: `tests/Bellows.Streams.Tests` (124 xUnit), `tests/Bellows.Streams.AotSmoke` (25/25 under
+  NativeAOT), `scripts/streams-check.sh` (real AOT `bell` + `bstreams`, 20/20 checks incl. `kill -9`
+  recovery, loop prevention, push flow-control, SIGTERM drain), `bellows-ts` offline 63 + live
+  TCP/WS streams 2/2, `bellows-draw` zero-peer replay/concurrency/kill-9 tests. CI jobs
+  `streams-tests`, `streams-aot-smoke` (3 RIDs), `streams-e2e`; `release-streams.yml` publishes
+  `bstreams-v*` tags.
+
 ## What's in the box
 
 | Path | What | Status |
@@ -148,20 +236,27 @@ await client.close();
 | `docs/PROTOCOL.md` | BWP v0.1 — normative spec + frozen golden vectors | ✅ M1 |
 | `src/Bellows/Protocol/Wire` | `FrameReader`, `Frames` codec (G2 headers), `WireBuffer`, `Goldens` | ✅ M1 (13 ns encode / 8 ns decode / 0 B) |
 | `src/Bellows/Routing` | `InternTable` + COW `Router` (exact map + wildcard trie + queue groups) | ✅ M3 (1.56 M deliveries/s) |
-| `src/Bellows.Client` | `BellowsClient`: handshake, alias-cached pub, sub, request, ping, **AutoReconnect + subscription replay** | ✅ M1–M5 |
+| `src/Bellows.Client` | `BellowsClient`: handshake, alias-cached pub, sub, request, ping, **AutoReconnect + subscription replay**, `PublishInline` (no REG burn for one-shot replies) | ✅ M1–M5, M2.0 |
 | `src/Bellows/Transport` | `IConnTransport` seam + `SocketTransport` (BCL, default) + `WebSocketTransport` (opt-in `--ws-port`, RFC 6455 carrier into the same `Conn`) + **epoll/eventfd reactor engine** (opt-in, B16 ADR) | ✅ M2–M4, post-1.0 WS |
 | `src/Bellows/Runtime` | `Server`, `Conn` (rings + writer claim-wake), `MsgBufPool` (native refcounted buffers), `OpsServer` (`/varz`/`/healthz`), `FixedHistogram` (B15) | ✅ M2–M5 |
 | `src/Bellows/Protocol/FrameParser` | NATS text parser — reference/bridge seed (DESIGN §15) | archived M0 |
 | `tools/Bellows.GenGoldens` | regenerates §12 wire vectors | ✅ M1 |
 | `tools/Bellows.Cli` | `bell serve/sub/pub/req/ping/bench/update/stop` — the product binary (fan-out, engines, ops port, `--ws-port` native WebSocket lane, `--nats-port` bridge, mesh flags, SIGTERM drain, self-update, machine lock, **NativeAOT publish**) | ✅ M2–M6, v0.2.0 WS |
 | `tools/Bellows.Stress` | hardening harness: `churn` (10 k-conn), `fuzz` (both decoders, seeded), `wire` (socket abuse), `wschurn` (WebSocket lifecycle churn) | ✅ M6, post-1.0 `wschurn` |
+| `src/Bellows.Streams` | Streams engine: `[NativeStruct]` segment/record headers, `MemoryMap` log + CRC recovery, retention, source-gen config, native ingest/writer, API server, pull/push consumers | ✅ M2.1–M2.4 |
+| `src/Bellows.Streams.Client` | `StreamsClient` C# SDK over `Bellows.Client` (muxed inbox, pull/push/ack helpers, `ConsumeAsync`) | ✅ M2.3–M2.4 |
+| `tools/Bellows.Streams` | `bstreams` NativeAOT CLI: `serve/info/pub/tail/consumers/--version`, flags > `BSTREAMS_*` env > default, exit codes 0/1/2/3, held signal registrations | ✅ M2.4–M2.5 |
+| `tests/Bellows.Streams.Tests` / `tests/Bellows.Streams.AotSmoke` | Streams xUnit gates (124) / NativeAOT smoke (25/25 checks) | ✅ M2.1–M2.5 |
+| `docs/STREAMS.md` | Streams design contract: storage format, ingest/commit, 6-subject wire formats, pull/push, SDKs, CLI, bellows-draw replay, CI gates | ✅ M2.0–M2.6 |
+| `scripts/streams-check.sh` | Real AOT `bell` + `bstreams` e2e: loop prevention, `kill -9` zero-loss `--sync` recovery, pull redelivery, push flow-control, ephemeral hygiene, SIGTERM drain | ✅ M2.5 |
+| `.github/workflows/release-streams.yml` | Separate `bstreams-v*` release pipeline (AOT bstreams ×3 RIDs + checksums + `--version` verify); `bell` release/installers untouched | ✅ M2.5 |
 | `examples/chat` | ~90-line console chat over the raw client — connect/publish/subscribe/rooms/liveness dogfood | ✅ M8 |
 | `examples/chat-bus` | the same chat on `Bellows.Messaging` — [Message] records + consumers + fluent registration | ✅ P4 |
 | `tests/Bellows.AotSmoke` | NativeAOT publish + run: goldens, stream replay, live handshake + ring echo + MsgBuf pool, **epoll engine fan-out** (SUB registration count-gated, waits named — M8), **WebSocket lane + TCP↔WS cross fan-out** | ✅ 74/74 on linux-x64 (prior 66 checks untouched + 8 WS checks) |
 | `bench/` | BDN harness + WireBench | ✅ M1 |
 | `docs/BENCHMARKS.md` | M4 bake-off tables (engine matrix, ingest ceilings, gnatsd yardstick, freeze postmortem map) | ✅ M4 |
 | `docs/OPS.md` | deployment: config, systemd, health/metrics semantics, memory bound, drain/failover | ✅ M5 |
-| `docs/USAGE.md` | client SDK + CLI + WebSocket/browser guide (subscribe/publish/request/reconnect, `bell` flags, browser `bellows-ts` interop) | ✅ M6, updated v0.2.0 |
+| `docs/USAGE.md` | client SDK + CLI + WebSocket/browser + Streams sidecar guide (subscribe/publish/request/reconnect, `bell` flags, browser `bellows-ts` interop, `bstreams`/`bellows-ts/streams`/C# SDK) | ✅ M6, updated v0.2.0 + Streams |
 | `docs/MESSAGING.md` | Bellows.Messaging plan: typed bus + `[Message]` source-gen over the raw client (P0–P4 ✅, CI legs live) | ✅ M10 |
 | `docs/CLUSTERING.md` | M9 plan + record: route wire (RSUB/RUNSUB), link ownership, interest/forwarding semantics, measurements, **named gaps** | ✅ M9 |
 | `docs/GUIDE.md` | **The user guide** — install/Docker/build, subjects & semantics, every CLI verb and exit code, client SDK nuances, `/varz` decoded, mesh, NATS bridge, limits, symptom-first troubleshooting | ✅ post-1.0 |
@@ -190,8 +285,9 @@ await client.close();
 | ~~M9~~ ✅ | Clustering: static route mesh over `CAP_ROUTE` — RSUB/RUNSUB interest announcements, structural loop-freedom (announce local-only + never re-forward, replacing the never-materialized "origin slot" plan), per-publish peer mask that also collapses overlapping legs to one copy, route heartbeat + redial + full replay, mesh-wide queue groups with member-count weighting; 24 cluster tests + a 3-process `mesh-check.sh` gate (see `docs/CLUSTERING.md`) |
 | post-1.0 NATS bridge + Docker ✅ | `--nats-port` bridge reviving the retained M0 text parser (`nats.go`/natscli clients share subjects, queue groups and mesh), plus NativeAOT container image + acceptance scripts |
 | post-1.0 WebSocket lane ✅ | Native opt-in `--ws-port` serving BWP over RFC 6455 on the exact same `Conn` session class (browsers via `bellows-ts` 0.2.0 with no relay) — released in **v0.2.0** (`docs/PROTOCOL.md` §13, `docs/DESIGN.md` §26) |
+| Phase 2 Bellows Streams ✅ | Separate in-repo sidecar `bstreams`: segmented MemoryMap log, 6-subject API, pull/push consumers, C# `StreamsClient` + `bellows-ts/streams`, CLI/AOT smoke/streams-check/CI/release-streams, `bellows-draw` zero-peer replay — `docs/STREAMS.md` (M2.0–M2.6; not tagged as a bstreams release yet) |
 
 Still deferred in `bell` core: native TLS (`SslStream` trim/AOT audit — use `wss://` via edge proxy), `MPUB`,
-MQTT, `$SYS` telemetry. Durable streams / JetStream-style persistence are planned as a **separate sidecar
-product** (Bellows Streams), keeping `bell`'s core broker 100% zero-disk (`docs/DESIGN.md` §1/§7/§13). Clustering
-moved **into** scope — M9 (`docs/DESIGN.md` §15).
+MQTT, `$SYS` telemetry. Durable streams / JetStream-style persistence ship as the **separate sidecar product**
+**Bellows Streams** (`bstreams`, `docs/STREAMS.md`), keeping `bell`'s core broker 100% zero-disk
+(`docs/DESIGN.md` §1/§7/§13). Clustering moved **into** scope — M9 (`docs/DESIGN.md` §15).
