@@ -45,6 +45,7 @@ public sealed class StreamLog : IDisposable
     private readonly ReaderWriterLockSlim _rw = new(LockRecursionPolicy.NoRecursion);
     private readonly List<Segment> _segments;
     private bool _disposed;
+    private ulong _committedSeq;
 
     public string Name { get; }
     public string DirectoryPath { get; }
@@ -72,6 +73,14 @@ public sealed class StreamLog : IDisposable
         DirectoryPath = directoryPath;
         _segments = segments;
         SegmentBytes = segmentBytes;
+        _committedSeq = segments[^1].LastSeq;
+    }
+
+    /// <summary>Last sequence durably established by <see cref="Commit"/> (msync + fsync). On
+    /// recovery all scanned valid records are persisted/committed before the log opens.</summary>
+    public ulong LastCommittedSeq
+    {
+        get { _rw.EnterReadLock(); try { return _committedSeq; } finally { _rw.ExitReadLock(); } }
     }
 
     public IReadOnlyList<string> SegmentPaths()
@@ -172,6 +181,7 @@ public sealed class StreamLog : IDisposable
             ThrowIfDisposed();
             foreach (var seg in _segments)
                 seg.Commit();
+            _committedSeq = _segments[^1].LastSeq;
         }
         finally { _rw.ExitWriteLock(); }
     }

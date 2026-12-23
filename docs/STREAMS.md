@@ -2,8 +2,10 @@
 
 Status: **PLAN — Phase 2 design frozen 2026-12-23.** Sibling doc for the v1 broker
 ([DESIGN.md](DESIGN.md)); answers DESIGN.md §13 risk 7 ("persistence needs its own design doc").
-M2.0 and M2.1 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage
-engine with 25 storage tests); M2.2–M2.6 are the implementation milestones below.
+M2.0–M2.2 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
+source-gen config, wildcard non-overlap validation, non-blocking native ingest + writer thread,
+group commit, gap markers and PING health probes — 111 storage/runtime tests); M2.3–M2.6 are the
+implementation milestones below.
 
 ## 1. Problem and boundary
 
@@ -422,7 +424,7 @@ bstreams consumers --connect host:port                        # list consumers v
 |---|---|
 | **M2.0** (done) | `docs/STREAMS.md`; `PublishInline`; reconnect pre-WELCOME state window; regression tests; all pre-existing suites green ×3 + AotSmoke. |
 | **M2.1** (done) | Segmented `MemoryMap` storage engine: headers, CRC scan recovery, group commit, retention, `ReadRecordAt` (plus data-dir lock, cursor atomic store, 25 tests). |
-| **M2.2** | Config source-gen, wildcard non-overlap validation, non-blocking ingest rings + writer thread, gap markers, broker health probes. |
+| **M2.2** (done) | Config source-gen, wildcard non-overlap validation, reserved-prefix filter, non-blocking native size-class ingest (`NativeBlock` + `MpMcRing<nint>` free lists → `MpMcRing<IngestItem>`, zero managed allocation on the pump callback), writer thread (seq/CRC/mapped copy), group commit every `syncMs`, append/commit signals, reconnect gap markers, periodic `PingAsync` health probes. |
 | **M2.3** | 6-subject API, pull consumers + leases/long-poll, confirmed `$STREAM.PUB` + dedupe, C# `StreamsClient` with muxed inbox; tiny-`AliasMax` test. |
 | **M2.4** | Push consumers + flow control/redelivery; C# push helper; `bellows-ts/streams` subpath with binary codecs and auto-ack; WS + TCP live tests. |
 | **M2.5** | `bstreams` CLI verbs/signals/exit codes; Streams test + AotSmoke projects; `scripts/streams-check.sh`; new CI jobs; `release-streams.yml`. |
@@ -430,6 +432,18 @@ bstreams consumers --connect host:port                        # list consumers v
 
 ## 14. Change notes
 
+- 2026-12-23 — M2.2 landed (`Config/`, `Runtime/`, `tests/Bellows.Streams.Tests`):
+  `SubjectPatterns` (token wildcard matcher + symmetric overlap checker with `>` = ≥1 token);
+  `StreamsConfig` loaded through the System.Text.Json source-gen `StreamsJsonContext` (camelCase,
+  comments/trailing commas, defaults, name/dup/overlap/limit validation); `IngestFilter` skipping
+  `apiPrefix`, `_INBOX.`, `$SYS.` and the engine-only `$STREAM.GAP`; `IngestBufferPool`
+  (`NativeBlock` per size class + `MpMcRing<nint>` free lists, preallocated, drops non-blocking);
+  `StreamsRuntime` with O(1) sid→stream array (same-sids reconnect replay), pump-thread callback
+  copying subject/reply/payload into native slots (zero managed allocations verified by test),
+  dedicated writer thread (Append assigns seq/CRC/mapped copy, group commit every `syncMs`,
+  `SeqSignal` append/commit waiters), reconnect gap markers (`RecordFlags.Gap`) triggered from
+  `OnReconnected`, and periodic `PingAsync` health probes (never awaiting `Closed`).
+  `StreamLog.LastCommittedSeq` added for sync/commit waits. 111 storage/runtime tests green.
 - 2026-12-23 — M2.1 landed (`src/Bellows.Streams/Storage`, `tests/Bellows.Streams.Tests`):
   `[NativeStruct]` `SegmentHeader` (64 B) / `RecordHeader` (40 B), preallocated fixed-size `.bst`
   segments created via `FileStream.SetLength` + `Flush(true)`, mapped read-write via

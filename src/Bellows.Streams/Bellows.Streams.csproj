@@ -14,4 +14,8 @@
                       ReferenceOutputAssembly="false" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="../Bellows.Client/Bellows.Client.csproj" />
+  </ItemGroup>
+
 </Project>
