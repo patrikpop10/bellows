@@ -4,10 +4,12 @@
     <Project Path="src/Bellows.Client/Bellows.Client.csproj" />
     <Project Path="src/Bellows.Messaging/Bellows.Messaging.csproj" />
     <Project Path="src/Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj" />
+    <Project Path="src/Bellows.Streams/Bellows.Streams.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Bellows.Messaging.AotSmoke/Bellows.Messaging.AotSmoke.csproj" />
     <Project Path="tests/Bellows.Messaging.Tests/Bellows.Messaging.Tests.csproj" />
+    <Project Path="tests/Bellows.Streams.Tests/Bellows.Streams.Tests.csproj" />
     <Project Path="tests/Bellows.Tests/Bellows.Tests.csproj" />
     <Project Path="tests/Bellows.AotSmoke/Bellows.AotSmoke.csproj" />
   </Folder>

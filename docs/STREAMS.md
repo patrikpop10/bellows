@@ -2,8 +2,8 @@
 
 Status: **PLAN — Phase 2 design frozen 2026-12-23.** Sibling doc for the v1 broker
 ([DESIGN.md](DESIGN.md)); answers DESIGN.md §13 risk 7 ("persistence needs its own design doc").
-M2.0 is landed (this doc + two additive `Bellows.Client` fixes with regression tests); M2.1–M2.6
-are the implementation milestones below.
+M2.0 and M2.1 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage
+engine with 25 storage tests); M2.2–M2.6 are the implementation milestones below.
 
 ## 1. Problem and boundary
 
@@ -118,23 +118,23 @@ after the fixed struct in the record body.
 
 | Field | Size | Notes |
 |---|---|---|
-| `Magic` | 4 | `"BST1"` / package constant |
+| `Magic` | 4 | `0x31475342` ("BSG1" little-endian) |
 | `Version` | 4 | format version (1) |
 | `Size` | 4 | segment capacity (`segmentBytes`) |
 | `SegmentIndex` | 8 | monotonic 0-based file index |
 | `FirstSeq` | 8 | logical first sequence in this segment |
 | `LastSeq` | 8 | logical last committed sequence (updated on commit) |
-| `WriteOffset` | 4 | end offset of the last valid contiguous record |
+| `WriteOffset` | 8 | end offset of the last valid contiguous record |
 | `CreatedUnixMs` | 8 | creation timestamp |
 | `Flags` | 4 | reserved (0) |
-| `HeaderCrc32` | 4 | `SimdSpan.Crc32` over the prefix bytes before this field |
-| reserved | 12 | zero; pads to 64 bytes |
+| `HeaderCrc32` | 4 | at offset 56: `SimdSpan.Crc32` over the 56 prefix bytes before it |
+| reserved | 4 | zero; pads to 64 bytes |
 
 **RecordHeader — 40 bytes**, at `WriteOffset`, immediately before the record body:
 
 | Field | Size | Notes |
 |---|---|---|
-| `Magic` | 4 | per-record magic |
+| `Magic` | 4 | `0x31525342` ("BSR1" little-endian) |
 | `Crc32` | 4 | `SimdSpan.Crc32` over bytes `[8 .. RecordLen)` (excludes Magic+Crc itself) |
 | `Seq` | 8 | per-stream sequence 1..N |
 | `TimestampUnixMs` | 8 | ingest/append wall-clock timestamp |
@@ -421,7 +421,7 @@ bstreams consumers --connect host:port                        # list consumers v
 | Milestone | Deliverable |
 |---|---|
 | **M2.0** (done) | `docs/STREAMS.md`; `PublishInline`; reconnect pre-WELCOME state window; regression tests; all pre-existing suites green ×3 + AotSmoke. |
-| **M2.1** | Segmented `MemoryMap` storage engine: headers, CRC scan recovery, group commit, retention, `ReadRecordAt`. |
+| **M2.1** (done) | Segmented `MemoryMap` storage engine: headers, CRC scan recovery, group commit, retention, `ReadRecordAt` (plus data-dir lock, cursor atomic store, 25 tests). |
 | **M2.2** | Config source-gen, wildcard non-overlap validation, non-blocking ingest rings + writer thread, gap markers, broker health probes. |
 | **M2.3** | 6-subject API, pull consumers + leases/long-poll, confirmed `$STREAM.PUB` + dedupe, C# `StreamsClient` with muxed inbox; tiny-`AliasMax` test. |
 | **M2.4** | Push consumers + flow control/redelivery; C# push helper; `bellows-ts/streams` subpath with binary codecs and auto-ack; WS + TCP live tests. |
@@ -430,6 +430,14 @@ bstreams consumers --connect host:port                        # list consumers v
 
 ## 14. Change notes
 
+- 2026-12-23 — M2.1 landed (`src/Bellows.Streams/Storage`, `tests/Bellows.Streams.Tests`):
+  `[NativeStruct]` `SegmentHeader` (64 B) / `RecordHeader` (40 B), preallocated fixed-size `.bst`
+  segments created via `FileStream.SetLength` + `Flush(true)`, mapped read-write via
+  `MemoryMap`, group commit (`MemoryMap.Flush()` = msync + `FileStream.Flush(true)` = fsync),
+  startup CRC scan recovering uncommitted mapped records and stopping at torn tails, slack
+  overwrite on next append, `bstreams.lock` (FileShare.None), sealed-segment retention with
+  cursor clamp `(AckSeq, Skipped)`, and atomic `.cur` writes (16-byte magic/version/ackSeq via
+  temp file + `File.Move(overwrite: true)`). 25 tests green.
 - 2026-12-23 — initial document (M2.0), collected from the approved Phase 2 brief. Landed in the
   same milestone: additive `BellowsClient.PublishInline` and the reconnect handshake state gate
   (`src/Bellows.Client/BellowsClient.cs`), with regression coverage in

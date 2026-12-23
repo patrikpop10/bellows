@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Bellows.Streams: durable segmented log storage & engine library (docs/STREAMS.md §2/§4).
+       Consumes the pinned Anvil toolkit like Bellows.csproj: [NativeStruct] source-gen for the
+       on-disk headers, MemoryMap for segments, SimdSpan.Crc32 for record integrity. -->
+  <PropertyGroup>
+    <RootNamespace>Bellows.Streams</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="AnvilSharp.Toolkit" />
+    <PackageReference Include="AnvilSharp.Toolkit.CodeGen"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>

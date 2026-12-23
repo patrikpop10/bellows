@@ -143,9 +143,9 @@ public class ClientAdditionsTests
         int port = serverA.Port;
 
         int reconnected = 0;
-        int callbackPublishError = 0;
         int delivered = 0;
-        string? deliveredPayload = null;
+        var callbackDone = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliveredTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         BellowsClient? client = null;
         Socket? listener = null;
         Socket? accepted = null;
@@ -167,17 +167,18 @@ public class ClientAdditionsTests
                         {
                             // State must already be open here: publishing inside the callback works.
                             client!.Publish("gate.flow", "from-onreconnected"u8);
+                            callbackDone.TrySetResult(null);
                         }
-                        catch
+                        catch (Exception ex)
                         {
-                            Interlocked.Increment(ref callbackPublishError);
+                            callbackDone.TrySetResult(ex);
                         }
                     },
                 });
             client.Subscribe("gate.flow", m =>
             {
-                if (Interlocked.Increment(ref delivered) == 1)
-                    deliveredPayload = Encoding.UTF8.GetString(m.Payload);
+                Interlocked.Increment(ref delivered);
+                deliveredTcs.TrySetResult(Encoding.UTF8.GetString(m.Payload));
             });
             Assert.True(await WaitUntil(() => serverA.HasMatchingSubscriptions("gate.flow"),
                 "gate.flow sub never registered on server A"));
@@ -232,10 +233,12 @@ public class ClientAdditionsTests
                 }
             }
 
-            Assert.True(await WaitUntil(() => Volatile.Read(ref reconnected) >= 1, "OnReconnected never fired", 10_000));
-            Assert.Equal(0, Volatile.Read(ref callbackPublishError));
-            Assert.True(await WaitUntil(() => Volatile.Read(ref delivered) >= 1, "post-reconnect delivery never arrived", 10_000));
-            Assert.Equal("from-onreconnected", deliveredPayload);
+            Exception? callbackError = await callbackDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(Volatile.Read(ref reconnected) >= 1, "OnReconnected never fired");
+            Assert.Null(callbackError); // publishing inside OnReconnected must succeed
+            string payload = await deliveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(Volatile.Read(ref delivered) >= 1, "post-reconnect delivery never arrived");
+            Assert.Equal("from-onreconnected", payload);
             Assert.True(serverB.HasMatchingSubscriptions("gate.flow"));
         }
         finally
