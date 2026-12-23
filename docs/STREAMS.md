@@ -2,14 +2,15 @@
 
 Status: **PLAN — Phase 2 design frozen 2026-12-23.** Sibling doc for the v1 broker
 ([DESIGN.md](DESIGN.md)); answers DESIGN.md §13 risk 7 ("persistence needs its own design doc").
-M2.0–M2.5 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
+M2.0–M2.6 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
 source-gen config, wildcard non-overlap validation, non-blocking native ingest + writer thread,
 group commit, gap markers and PING health probes; six-subject API, pull consumers, confirmed
 `$STREAM.PUB`, the C# `StreamsClient` SDK; push consumers with FIFO flow-control/redelivery and
 the `bellows-ts/streams` subpath; full `bstreams` CLI, AOT smoke matrix, `streams-check.sh` e2e,
-CI gates and `release-streams.yml` — 124 C# storage/API/SDK/push tests, 25/25 AOT smoke checks,
-18/18 streams-check checks, 63 TS unit tests and live TCP/WS `bell`+`bstreams` tests). M2.6 is
-the remaining bellows-draw integration milestone.
+CI gates and `release-streams.yml`; `bellows-draw` Streams replay + `eid` dedupe + zero-peer
+killer e2e — 124 C# storage/API/SDK/push tests, 25/25 AOT smoke checks, 20/20 streams-check
+checks, 63 TS unit tests, live TCP/WS `bell`+`bstreams` tests, and bellows-draw 42 unit tests,
+10/10 legacy e2e, 8/8 Playwright UI tests, 2/2 Streams killer live tests).
 
 ## 1. Problem and boundary
 
@@ -457,7 +458,29 @@ bstreams consumers [--connect ...] [--token ...] [--api-token ...] [--api-prefix
   handler settles; `--delay-ms` exercises the bounded flow-control window).
 - `consumers` prints `{ "ok": true, "consumers": [...] }` JSON from `$STREAM.INFO`.
 
-## 10. `bellows-draw` integration (M2.6)
+## 10. `bellows-draw` integration (M2.6 — landed)
+
+Implementation notes (beyond the design bullets below):
+- `streams.json` at the bellows-draw root declares `DRAW` with `subjects: ["draw.*.events"]`.
+- `web/src/lib/sync.ts` keeps the locked public surface (`BoardSync` constructor/methods,
+  `SyncHandlers`) and auto-detects `$STREAM.INFO` (800 ms) after the PING barrier:
+  `?streams=0` / `BD_STREAMS=0` disables; `?api-token=` / `BD_API_TOKEN` flows to
+  `StreamsClient`. Write events now carry a unique `eid` alongside stroke `id`.
+- Streaming replay: create ephemeral pull consumer `replay-<member>-<rand>` on `DRAW`
+  (`filterSubject: draw.<session>.events`, `start: 'first'`), fetch up to 500 records per
+  batch with cumulative `ackSeq = leaseTo` until empty, apply strokes/clears in order into the
+  fresh `SessionStore` while buffering live `.events` deliveries from the moment subscriptions
+  exist, then drain buffered live events through the same bounded `eid` dedupe set; delete the
+  ephemeral consumer in `finally` before announcing open (no peer snapshot request when Streams
+  is active). Any Streams timeout/API error/missing `DRAW` falls back to the unchanged Phase 1
+  peer-snapshot path.
+- Verification: `tests/streams-replay.test.ts` (7 unit tests: auto-detect fallback, replay order
+  + clear, buffering/eid dedupe, hostile replay, config flags) keeps existing 35 tests untouched;
+  `tests-live/streams-draw.live.ts` (real AOT bell + bstreams): zero-peer disk replay + no
+  consumer files, concurrent writes during replay converge, `kill -9` bstreams restart recovery;
+  `e2e/ui.pw.mjs` adds 2 real-Chromium Streams tests (zero-peer board survival + ephemeral disk
+  hygiene, concurrent replay convergence) on top of the original 6 UI tests; CI e2e job builds
+  sibling bstreams and runs the Streams live + Playwright suites.
 
 - Example `streams.json` adds a `DRAW` stream with `subjects: ["draw.*.events"]` — matches only
   strokes + clears. This is why Phase 1 keeps cursors on `draw.<s>.cursor`, presence on
@@ -538,10 +561,18 @@ bstreams consumers [--connect ...] [--token ...] [--api-token ...] [--api-prefix
 | **M2.3** (done) | Six-subject API (binary + JSON FETCH), pull consumers with durable cursor + serial lease/long-poll/filter/NACK redelivery, confirmed `$STREAM.PUB` (sync barrier + bounded `FlatMap` msgId dedupe), constant-time `--api-token` on mutating endpoints, C# `StreamsClient` muxed inbox SDK; tiny-`AliasMax` no-burn test; durable reload/ephemeral expiry gates. |
 | **M2.4** (done) | Push consumers on the same engine (FIFO `pumpCursor`/`inFlight`/`ackFloor`, bounded window, filter skip, O(1) redelivery timer + attempts/maxDeliveries park, ackPolicy none, debounced durable cursor, ephemeral reap); binary PushEnvelope codec; C# `SubscribePush` auto-ack/nack helper; `bellows-ts/streams` subpath exporting `StreamsClient` + DataView codecs; offline TS tests + real bell+bstreams TCP/WS live tests; minimal `bstreams serve` host. |
 | **M2.5** (done) | `bstreams` CLI (serve/info/pub/tail/consumers + version, flags > `BSTREAMS_*` env > defaults, SIGTERM/SIGINT via held `PosixSignalRegistration`, exit 0/1/2/3); pull/push tail modes + durable resume + ephemeral cleanup; `Bellows.Streams.AotSmoke` (25/25 checks); `scripts/streams-check.sh` (18/18 checks); additive CI jobs `streams-tests`/`streams-aot-smoke`/`streams-e2e`; `release-streams.yml` on `bstreams-v*`. |
-| **M2.6** | `bellows-draw` Streams integration: `DRAW` stream config, ephemeral replay consumer + live buffering/dedupe, auto-detect fallback, no-peers-replay killer e2e + crash/disk hygiene. |
+| **M2.6** (done) | `bellows-draw` Streams integration: root `streams.json` DRAW stream; `eid` on board events; `BoardSync` auto-detect (`$STREAM.INFO` 800 ms / `?streams=0` / `BD_STREAMS=0`, api-token support), ephemeral pull replay from `firstSeq` + live buffering + bounded `eid` dedupe + consumer delete + peer-snapshot fallback; zero-peer replay, concurrent-write convergence, `kill -9` restart recovery and ephemeral disk hygiene covered by unit (7), live (2) and Playwright (2 new, 8 total) tests; bellows-draw CI builds bstreams. |
 
 ## 14. Change notes
 
+- 2026-12-23 — M2.6 landed (`bellows-draw`: repacked vendor `bellows-ts-0.2.0.tgz` with
+  `streams` export, root `streams.json`, `web/src/lib/sync.ts` Streams auto-detect/replay/eid
+  buffering/dedupe + fallback, `vitest.config.ts` BD_STREAMS=0 for existing unit tests,
+  `tests/streams-replay.test.ts`, `tests-live/streams-harness.mjs` +
+  `tests-live/streams-draw.live.ts`, `e2e/ui.pw.mjs` real-Chromium Streams replay/concurrency
+  tests, CI e2e job builds sibling bstreams and runs Streams live + 8 Playwright tests, README).
+  Verified: bellows-draw 42/42 unit, 10/10 legacy e2e, 2/2 live sync, 2/2 Streams killer live,
+  8/8 Playwright UI.
 - 2026-12-23 — M2.5 landed (`tools/Bellows.Streams/Program.cs`, `scripts/streams-check.sh`,
   `tests/Bellows.Streams.AotSmoke`, `.github/workflows/ci.yml` additive jobs,
   `.github/workflows/release-streams.yml`, `docs/STREAMS.md`): full `bstreams` CLI with
