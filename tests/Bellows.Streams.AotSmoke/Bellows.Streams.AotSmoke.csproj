@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Streams NativeAOT smoke: publishes with PublishAot and EXECUTES storage, config,
+       runtime/API and SDK pull/push paths natively (mirrors Bellows.AotSmoke). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <PublishAot>true</PublishAot>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="$(RuntimeIdentifier.StartsWith('linux-x64')) Or $(RuntimeIdentifier.StartsWith('win-x64')) Or ('$(RuntimeIdentifier)' == '' And $([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()) == 'X64')">
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == ''">x86-64-v3</IlcInstructionSet>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Bellows/Bellows.csproj" />
+    <ProjectReference Include="../../src/Bellows.Client/Bellows.Client.csproj" />
+    <ProjectReference Include="../../src/Bellows.Streams/Bellows.Streams.csproj" />
+    <ProjectReference Include="../../src/Bellows.Streams.Client/Bellows.Streams.Client.csproj" />
+  </ItemGroup>
+
+</Project>

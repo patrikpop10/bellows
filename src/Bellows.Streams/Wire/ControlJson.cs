@@ -164,6 +164,12 @@ public sealed class ResponseIdDto
 }
 
 /// <summary>Durable consumer definition stored as <c>consumers/&lt;STREAM&gt;/&lt;NAME&gt;.json</c>.</summary>
+public sealed class ConsumerListResponse
+{
+    public bool Ok { get; set; } = true;
+    public List<InfoConsumerDto> Consumers { get; set; } = [];
+}
+
 public sealed class ConsumerDefinitionDto
 {
     public string? Stream { get; set; }
@@ -191,4 +197,5 @@ public sealed class ConsumerDefinitionDto
 [JsonSerializable(typeof(ResponseIdDto))]
 [JsonSerializable(typeof(ConsumerDefinitionDto))]
 [JsonSerializable(typeof(PushConfigDto))]
+[JsonSerializable(typeof(ConsumerListResponse))]
 internal partial class ControlJsonContext : JsonSerializerContext;

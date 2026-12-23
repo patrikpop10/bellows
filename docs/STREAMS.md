@@ -2,12 +2,14 @@
 
 Status: **PLAN — Phase 2 design frozen 2026-12-23.** Sibling doc for the v1 broker
 ([DESIGN.md](DESIGN.md)); answers DESIGN.md §13 risk 7 ("persistence needs its own design doc").
-M2.0–M2.4 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
+M2.0–M2.5 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
 source-gen config, wildcard non-overlap validation, non-blocking native ingest + writer thread,
 group commit, gap markers and PING health probes; six-subject API, pull consumers, confirmed
 `$STREAM.PUB`, the C# `StreamsClient` SDK; push consumers with FIFO flow-control/redelivery and
-the `bellows-ts/streams` subpath — 124 C# storage/API/SDK/push tests plus 63 TS unit tests and
-live TCP/WS `bell`+`bstreams` tests); M2.5–M2.6 are the implementation milestones below.
+the `bellows-ts/streams` subpath; full `bstreams` CLI, AOT smoke matrix, `streams-check.sh` e2e,
+CI gates and `release-streams.yml` — 124 C# storage/API/SDK/push tests, 25/25 AOT smoke checks,
+18/18 streams-check checks, 63 TS unit tests and live TCP/WS `bell`+`bstreams` tests). M2.6 is
+the remaining bellows-draw integration milestone.
 
 ## 1. Problem and boundary
 
@@ -418,27 +420,42 @@ Both are additive and landed with regression tests in
    to `0` **before** `OnReconnected` fires so publishing inside the callback works. (Publishing
    inside `OnReconnected` is how the SDK and `bstreams` announce recovery.)
 
-## 9. `bstreams` CLI and process contract (M2.5)
+## 9. `bstreams` CLI and process contract (M2.5 — landed)
 
 ```
-bstreams serve --data <dir> --connect host:port [--config streams.json] [--token ...] [--api-token ...]
-bstreams info    --connect host:port [--api-token ...]
-bstreams pub     --subject <s> --payload <...>                # raw broker publish (passive ingest)
-bstreams pub     --stream <NAME> --payload <...> [--sync]    # confirmed $STREAM.PUB; prints seq
-bstreams tail    --stream <NAME> [--ephemeral]               # ConsumeAsync print, auto-ack
-bstreams consumers --connect host:port                        # list consumers via $STREAM.INFO
+bstreams --version
+bstreams serve    --data <dir> --connect host:port [--config streams.json]
+                  [--token T] [--api-token T] [--api-prefix P] [--sync-ms N]
+                  [--segment-bytes N] [--lease-ms N] [--ephemeral-ms N]
+bstreams info     [--connect host:port] [--token T] [--api-token T] [--api-prefix P] [--pretty]
+bstreams pub      SUBJECT [PAYLOAD...] [--subject S] [--payload P] [--payload-file F]
+                  [--stream NAME] [--reply-to R] [--msg-id N] [--sync]
+bstreams tail     --stream NAME [--consumer N] [--start first|last|seq:N] [--filter PATTERN]
+                  [--count N] [--durable] [--long-poll-ms N]
+                  [--push-deliver SUBJECT] [--max-in-flight N] [--max-in-flight-bytes N]
+                  [--ack-wait-ms N] [--max-deliveries N] [--ack-policy explicit|none] [--delay-ms N]
+bstreams consumers [--connect ...] [--token ...] [--api-token ...] [--api-prefix ...]
 ```
 
-- Precedence: CLI flag > env (`BSTREAMS_*`) > default.
-- Exit codes: **0** clean drain, **1** fatal, **2** usage/config/unreachable, **3** data-dir lock
-  held.
-- Signal handling: hold `PosixSignalRegistration` in `using` locals (repo lesson: a finalized
-  registration lets SIGTERM kill the process with rc=143 instead of a graceful drain returning 0).
-- Goodbye path: stop accepting API requests, drain ingest ring + writer, flush/fsync segments,
-  remove ephemeral consumers, dispose client/engine cleanly.
-- Start engine/disk recovery before/alongside broker connect.
-- `tail` uses an ephemeral consumer by default and deletes it on Ctrl-C (server also reaps leaked
-  ephemerals on inactivity).
+- Precedence: CLI flag > env (`BSTREAMS_<FLAG>` with hyphens as underscores, e.g.
+  `BSTREAMS_CONNECT`, `BSTREAMS_DATA`, `BSTREAMS_API_TOKEN`, `BSTREAMS_STREAM`) > default.
+- Exit codes: **0** clean drain/success, **1** fatal/API error, **2** usage/config/unreachable
+  broker, **3** data-dir lock held.
+- Signal handling: `PosixSignalRegistration` for SIGTERM/SIGINT held in `using` locals (a finalized
+  registration lets SIGTERM kill with rc=143 instead of graceful 0). The CLI tracks its own PIDs;
+  process gates never touch an unrelated serve/broker.
+- Goodbye path: cancel API/long-polls, drain ingest ring + writer, flush/fsync segments, flush
+  durable push cursors, remove ephemeral consumers, close client, release `bstreams.lock`.
+- `serve` starts engine/disk recovery (lock + stream segments scan) before/alongside the broker
+  dial and retries until the broker is reachable or signalled.
+- `pub --stream NAME` sends confirmed `$STREAM.PUB` and prints `seq` (add `--sync` for msync+fsync);
+  without `--stream` it is a raw broker publish for passive-ingest tests.
+- `tail` pull mode uses `ConsumeAsync` (auto-ack as the iterator advances, printing
+  `seq=… subject=… redelivered=… payload=…`), creates an ephemeral consumer by default and deletes
+  it on Ctrl-C/SIGTERM; `--durable` resumes an existing durable consumer (used by redelivery
+  tests). `--push-deliver SUBJECT` switches to the push helper subscription (auto-ack after the
+  handler settles; `--delay-ms` exercises the bounded flow-control window).
+- `consumers` prints `{ "ok": true, "consumers": [...] }` JSON from `$STREAM.INFO`.
 
 ## 10. `bellows-draw` integration (M2.6)
 
@@ -467,24 +484,35 @@ bstreams consumers --connect host:port                        # list consumers v
   - `bstreams` `kill -9` + restart recovery preserves confirmed records.
   - Ephemeral consumer disk hygiene (no leftover consumer files).
 
-## 11. Testing and CI gates (M2.5/M2.6)
+## 11. Testing and CI gates (M2.5/M2.6 — landed M2.5)
 
-- `tests/Bellows.Streams.Tests`: xUnit; **must** override `<IsAotCompatible>false</IsAotCompatible>`
-  and `<EnableTrimAnalyzer>false</EnableTrimAnalyzer>` (inherited `Directory.Build.props` sets
-  both `true`, plus Release `TreatWarningsAsErrors`), and add `AssemblyInfo.cs` with
-  `[assembly: CollectionBehavior(DisableTestParallelization = true)]` because
-  `NativeBlock.LiveBlocks` is a process-wide canary. Each test uses its own temp dir and cleans it
-  in `finally`.
-- `tests/Bellows.Streams.AotSmoke`: NativeAOT plain Exe exercising storage/codec/client paths.
-- `scripts/streams-check.sh` (real NativeAOT `bell` + `bstreams`, isolated `TMPDIR` per `bell`,
+- `tests/Bellows.Streams.Tests`: xUnit; overrides `<IsAotCompatible>false</IsAotCompatible>` and
+  `<EnableTrimAnalyzer>false</EnableTrimAnalyzer>`, plus `AssemblyInfo.cs`
+  `[assembly: CollectionBehavior(DisableTestParallelization = true)]` (NativeBlock.LiveBlocks
+  global canary); per-test temp dir cleaned in `finally`. 124 tests (storage/config/API/pull/
+  push/SDK).
+- `tests/Bellows.Streams.AotSmoke` (landed): NativeAOT plain Exe exercising on-disk headers +
+  recovery/retention, source-gen config JSON, pattern overlap, binary control/PushEnvelope codecs,
+  live in-process broker + runtime/API + C# SDK confirmed PUB/pull fetch/ack and push auto-ack:
+  25/25 checks pass under NativeAOT (linux-x64 verified locally; CI matrix Linux x64/arm64 +
+  Windows x64).
+- `scripts/streams-check.sh` (landed; real NativeAOT `bell` + `bstreams`, isolated bell TMPDIR,
   dynamic ports, readiness by polling `bstreams info`):
-  - `kill -9` recovery with `$STREAM.PUB --sync` confirmed publishes → deterministic zero-loss
-    assertion.
-  - `>` loop prevention with `$STREAM.`/`_INBOX.` chatter (no self-ingest).
-  - Consumer redelivery (lease expiry / NACK / ack wait) and push flow-control behavior.
-  - SIGTERM drain exits 0.
-- CI: add new jobs `streams-tests`, `streams-aot-smoke` (3 RIDs), and `streams-e2e` (ubuntu-24.04
-  running `scripts/streams-check.sh`); leave all pre-existing CI jobs and steps untouched.
+  - exit-code checks (unknown verb 2, second serve lock held 3);
+  - `>` loop prevention with `$STREAM.`/`_INBOX.`/`$SYS.` chatter and passive raw ingest;
+  - `kill -9` bstreams recovery after five `$STREAM.PUB --sync` confirms → replay of all 6 records
+    (zero loss) via `bstreams tail`;
+  - pull consumer lease-expiry redelivery (durable `tail`, `redelivered=true`);
+  - push flow-control with slow handler + `maxInFlight=2` (observed in-flight exactly 2, all 4
+    delivered), ephemeral cleanup/no files, SIGTERM tail exit 0;
+  - SIGTERM drain of `bstreams serve` and `bell serve` both exit 0.
+  Locally: 18/18 checks pass.
+- CI `ci.yml`: additive jobs `streams-tests`, `streams-aot-smoke` (linux-x64, linux-arm64,
+  win-x64), `streams-e2e` (publishes AOT bell + bstreams, runs `scripts/streams-check.sh`);
+  all pre-existing jobs/steps untouched.
+- Release: `.github/workflows/release-streams.yml` triggered on `bstreams-v*` tags publishes
+  `bstreams-<ver>-<rid>.tar.gz|.zip` + checksums and verifies `--version`; `release.yml`,
+  `install.sh`, `install.ps1` and `bell` packaging untouched.
 - Local suites after M2.0 edits: `dotnet build Bellows.slnx -c Release`, `dotnet test
   tests/Bellows.Tests -c Release`, `dotnet test tests/Bellows.Messaging.Tests -c Release`,
   `dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64` and run the smoke.
@@ -509,11 +537,21 @@ bstreams consumers --connect host:port                        # list consumers v
 | **M2.2** (done) | Config source-gen, wildcard non-overlap validation, reserved-prefix filter, non-blocking native size-class ingest (`NativeBlock` + `MpMcRing<nint>` free lists → `MpMcRing<IngestItem>`, zero managed allocation on the pump callback), writer thread (seq/CRC/mapped copy), group commit every `syncMs`, append/commit signals, reconnect gap markers, periodic `PingAsync` health probes. |
 | **M2.3** (done) | Six-subject API (binary + JSON FETCH), pull consumers with durable cursor + serial lease/long-poll/filter/NACK redelivery, confirmed `$STREAM.PUB` (sync barrier + bounded `FlatMap` msgId dedupe), constant-time `--api-token` on mutating endpoints, C# `StreamsClient` muxed inbox SDK; tiny-`AliasMax` no-burn test; durable reload/ephemeral expiry gates. |
 | **M2.4** (done) | Push consumers on the same engine (FIFO `pumpCursor`/`inFlight`/`ackFloor`, bounded window, filter skip, O(1) redelivery timer + attempts/maxDeliveries park, ackPolicy none, debounced durable cursor, ephemeral reap); binary PushEnvelope codec; C# `SubscribePush` auto-ack/nack helper; `bellows-ts/streams` subpath exporting `StreamsClient` + DataView codecs; offline TS tests + real bell+bstreams TCP/WS live tests; minimal `bstreams serve` host. |
-| **M2.5** | `bstreams` CLI verbs/signals/exit codes; Streams test + AotSmoke projects; `scripts/streams-check.sh`; new CI jobs; `release-streams.yml`. |
+| **M2.5** (done) | `bstreams` CLI (serve/info/pub/tail/consumers + version, flags > `BSTREAMS_*` env > defaults, SIGTERM/SIGINT via held `PosixSignalRegistration`, exit 0/1/2/3); pull/push tail modes + durable resume + ephemeral cleanup; `Bellows.Streams.AotSmoke` (25/25 checks); `scripts/streams-check.sh` (18/18 checks); additive CI jobs `streams-tests`/`streams-aot-smoke`/`streams-e2e`; `release-streams.yml` on `bstreams-v*`. |
 | **M2.6** | `bellows-draw` Streams integration: `DRAW` stream config, ephemeral replay consumer + live buffering/dedupe, auto-detect fallback, no-peers-replay killer e2e + crash/disk hygiene. |
 
 ## 14. Change notes
 
+- 2026-12-23 — M2.5 landed (`tools/Bellows.Streams/Program.cs`, `scripts/streams-check.sh`,
+  `tests/Bellows.Streams.AotSmoke`, `.github/workflows/ci.yml` additive jobs,
+  `.github/workflows/release-streams.yml`, `docs/STREAMS.md`): full `bstreams` CLI with
+  flag/env precedence, usage/lock/unreachable/API exit-code mapping, signal-held graceful drain,
+  retrying broker dial after disk recovery, confirmed/raw `pub`, pull/push `tail` (auto-ack,
+  durable resume, ephemeral cleanup), `info`/`consumers` JSON; NativeAOT AOT smoke project +
+  matrix; real-process `streams-check.sh` (loop prevention, kill -9 sync zero-loss replay, pull
+  redelivery, push flow-control maxInFlight window, ephemeral hygiene, SIGTERM 0); separate
+  `bstreams-v*` release workflow. Verified: AOT smoke 25/25, streams-check 18/18, C# Streams
+  tests 124/124, existing suites green.
 - 2026-12-23 — M2.4 landed (`Api/StreamsApiServer` push pump + ack handling, `Wire/ControlWire`
   PushEnvelope codec, `ControlJson` push config/info fields, `StreamsClient.SubscribePush`,
   `tests/Bellows.Streams.Tests/PushTests.cs`, `bellows-ts/src/streams.ts` + package export,

@@ -38,11 +38,14 @@ public sealed class StreamsClient : IAsyncDisposable
     private long _nextRequestId;
     private int _disposed;
 
-    private StreamsClient(BellowsClient client, StreamsClientOptions options)
+    /// <summary>Wrap an already-connected BellowsClient (subscribes the muxed inbox immediately).</summary>
+    public StreamsClient(BellowsClient client, StreamsClientOptions? options = null)
     {
+        ArgumentNullException.ThrowIfNull(client);
         _client = client;
-        _options = options;
+        _options = options ?? new StreamsClientOptions();
         _inbox = "_INBOX.streams." + Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        Attach();
     }
 
     public static async ValueTask<StreamsClient> ConnectAsync(System.Net.IPEndPoint endpoint,
@@ -58,11 +61,9 @@ public sealed class StreamsClient : IAsyncDisposable
             AutoReconnect = options.AutoReconnect,
         };
         var client = await BellowsClient.ConnectAsync(endpoint, clientOptions).ConfigureAwait(false);
-        var sdk = new StreamsClient(client, options);
         try
         {
-            sdk.Attach();
-            return sdk;
+            return new StreamsClient(client, options);
         }
         catch
         {

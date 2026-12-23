@@ -289,3 +289,59 @@ jobs:
         run: bash scripts/docker-ws-check.sh
         env:
           IMG: bellows:ci-ws
+
+
+  # M2.5 Streams gates — additive jobs (all pre-existing jobs/steps above are untouched).
+  streams-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - run: dotnet build Bellows.slnx -c Release
+      - run: dotnet test tests/Bellows.Streams.Tests -c Release --no-build
+
+  streams-aot-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+            install: sudo apt-get update && sudo apt-get install -y clang
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            install: sudo apt-get update && sudo apt-get install -y clang
+          - os: windows-2022
+            rid: win-x64
+            install: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Toolchain
+        if: matrix.install != ''
+        run: ${{ matrix.install }}
+      - name: Publish Streams AOT smoke
+        run: dotnet publish tests/Bellows.Streams.AotSmoke -c Release -r ${{ matrix.rid }}
+      - name: Run smoke
+        run: ./tests/Bellows.Streams.AotSmoke/bin/Release/net11.0/${{ matrix.rid }}/publish/Bellows.Streams.AotSmoke${{ matrix.os == 'windows-2022' && '.exe' || '' }}
+
+  streams-e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Install clang (NativeAOT)
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Publish NativeAOT bell + bstreams
+        run: |
+          dotnet publish tools/Bellows.Cli -c Release -r linux-x64
+          dotnet publish tools/Bellows.Streams -c Release -r linux-x64
+      - name: Run streams-check.sh
+        run: bash scripts/streams-check.sh
