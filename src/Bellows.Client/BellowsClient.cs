@@ -43,7 +43,8 @@ public sealed class BellowsClient : IAsyncDisposable
     private uint _pingIntervalMs = 5_000;
     private byte _pingMax = 3;
     private ulong _pingCounter;
-    private int _state; // 0 open, 1 closing, 2 closed
+    private int _state; // 0 open, 1 closing/reconnecting, 2 closed
+    private bool _handshaking; // reconnect socket attached, WELCOME + replay not finished yet (guarded by _lock)
     private int _disposeGuard;
     private string? _closeDetail;
     private Task? _pump;
@@ -192,22 +193,34 @@ public sealed class BellowsClient : IAsyncDisposable
     /// <summary>Fire-and-forget publish; reaches the socket before this call returns
     /// (NATS-style client semantics — no hidden buffering surprises).</summary>
     public void Publish(string subject, ReadOnlySpan<byte> payload = default, string? replyTo = null)
-        => PublishCore(subject, payload, replyTo, flushNow: true);
+        => PublishCore(subject, payload, replyTo, flushNow: true, aliasSubject: true);
 
     /// <summary>Stages the frame in the connection's 64 KiB pending buffer; call Flush() to
     /// ship. For throughput loops — amortizes one Send per batch instead of per message.</summary>
     public void PublishBatched(string subject, ReadOnlySpan<byte> payload = default, string? replyTo = null)
-        => PublishCore(subject, payload, replyTo, flushNow: false);
+        => PublishCore(subject, payload, replyTo, flushNow: false, aliasSubject: true);
 
-    private void PublishCore(string subject, ReadOnlySpan<byte> payload, string? replyTo, bool flushNow)
+    /// <summary>Publish with an INLINE subject instead of a connection-scoped REG alias
+    /// (PROTOCOL.md §1). For replies to high-cardinality one-shot subjects — notably the
+    /// `_INBOX.&lt;guid&gt;` reply subjects minted per request: aliasing those via Publish would
+    /// permanently burn one REG slot each against the server's never-evicted AliasMax budget.
+    /// No REG frame is written; the subject rides inline in the PUB body.</summary>
+    public void PublishInline(string subject, ReadOnlySpan<byte> payload = default, string? replyTo = null)
+        => PublishCore(subject, payload, replyTo, flushNow: true, aliasSubject: false);
+
+    private void PublishCore(string subject, ReadOnlySpan<byte> payload, string? replyTo, bool flushNow, bool aliasSubject)
     {
         EnsureOpen();
+        byte[]? subjectBytes = aliasSubject ? null : Encoding.UTF8.GetBytes(subject);
         byte[]? replyBytes = replyTo is null ? null : Encoding.UTF8.GetBytes(replyTo);
         lock (_lock)
         {
-            uint subjAlias = EnsureAliasLocked(subject);
+            SubjectRef subjRef = aliasSubject
+                ? SubjectRef.OfAlias(EnsureAliasLocked(subject))
+                : SubjectRef.OfInline(subjectBytes!);
+            SubjectRef replyRef = replyBytes is null ? SubjectRef.None : SubjectRef.OfInline(replyBytes);
             int size = Bwp.FrameHeaderSize + PubFixed.WireSize
-                       + (replyBytes is null ? 0 : 2 + replyBytes.Length) + payload.Length;
+                       + subjRef.ExtraSize + replyRef.ExtraSize + payload.Length;
             if (_pendLen + size > _pend.Length)
                 FlushPendingLocked();
             if (size > _pend.Length)
@@ -217,8 +230,7 @@ public sealed class BellowsClient : IAsyncDisposable
                 try
                 {
                     var bw = new BinWriter(big.AsSpan(0, size));
-                    Frames.WritePub(ref bw, SubjectRef.OfAlias(subjAlias),
-                        replyBytes is null ? SubjectRef.None : SubjectRef.OfInline(replyBytes), payload);
+                    Frames.WritePub(ref bw, subjRef, replyRef, payload);
                     SendRawLocked(big, (int)bw.Position);
                 }
                 finally
@@ -228,8 +240,7 @@ public sealed class BellowsClient : IAsyncDisposable
                 return;
             }
             var w = new BinWriter(_pend.AsSpan(_pendLen, size));
-            Frames.WritePub(ref w, SubjectRef.OfAlias(subjAlias),
-                replyBytes is null ? SubjectRef.None : SubjectRef.OfInline(replyBytes), payload);
+            Frames.WritePub(ref w, subjRef, replyRef, payload);
             _pendLen += (int)w.Position;
             if (flushNow)
                 FlushPendingLocked();
@@ -552,7 +563,7 @@ public sealed class BellowsClient : IAsyncDisposable
                     byte[] buf = new byte[Bwp.FrameHeaderSize + PingFixed.WireSize];
                     var w = new BinWriter(buf);
                     Frames.WritePingPong(ref w, FrameKind.Pong, op);
-                    SendLocked(buf, w.Position);
+                    SendInternalLocked(buf, w.Position);
                 }
                 return;
             }
@@ -592,12 +603,14 @@ public sealed class BellowsClient : IAsyncDisposable
         var w = new BinWriter(buf);
         Frames.WriteStart(ref w, Caps.None, clientId, token, user, pass);
         lock (_lock)
-            SendLocked(buf, w.Position);
+            SendInternalLocked(buf, w.Position);
     }
 
     /// <summary>Bind-or-reuse a client alias; REG is written inside the caller's lock so it can
-    /// never reorder behind its first PUB/SUB (ordering rule §5). Caller holds <c>_lock</c>.</summary>
-    private uint EnsureAliasLocked(string subject)
+    /// never reorder behind its first PUB/SUB (ordering rule §5). Caller holds <c>_lock</c>.
+    /// <paramref name="internalSend"/> is for subscription replay on a reconnecting session,
+    /// which writes REG while <c>_state</c> is still non-open (handshake window).</summary>
+    private uint EnsureAliasLocked(string subject, bool internalSend = false)
     {
         if (_subjectAliases.TryGetValue(subject, out uint existing))
             return existing;
@@ -609,7 +622,10 @@ public sealed class BellowsClient : IAsyncDisposable
         byte[] buf = new byte[size];
         var w = new BinWriter(buf);
         Frames.WriteReg(ref w, alias, bytes);
-        SendLocked(buf, w.Position);
+        if (internalSend)
+            SendInternalLocked(buf, w.Position);
+        else
+            SendLocked(buf, w.Position);
         _subjectAliases[subject] = alias;
         return alias;
     }
@@ -634,6 +650,30 @@ public sealed class BellowsClient : IAsyncDisposable
         }
     }
 
+    /// <summary>Internal control write (START, PONG, replayed REG/SUB). Unlike SendLocked this
+    /// is allowed during the reconnect handshake window (<c>_handshaking</c>) where the public
+    /// surface is deliberately still non-open until WELCOME + subscription replay complete.
+    /// Caller holds <c>_lock</c>.</summary>
+    private void SendInternalLocked(byte[] frame, nuint written)
+    {
+        if (Volatile.Read(ref _state) != 0 && !_handshaking)
+            return;
+        if (_pendLen != 0)
+        {
+            int len = _pendLen;
+            _pendLen = 0;
+            try { _sock.Send(_pend.AsSpan(0, len), SocketFlags.None); } catch (SocketException) { Volatile.Write(ref _state, 1); return; }
+        }
+        try
+        {
+            _sock.Send(frame.AsSpan(0, (int)written), SocketFlags.None);
+        }
+        catch (SocketException)
+        {
+            Volatile.Write(ref _state, 1);
+        }
+    }
+
     private void EnsureOpen()
     {
         if (Volatile.Read(ref _state) != 0)
@@ -648,6 +688,7 @@ public sealed class BellowsClient : IAsyncDisposable
         TaskCompletionSource<bool>[] pending;
         lock (_lock)
         {
+            _handshaking = false;
             pending = [.. _pongs.Values];
             _pongs.Clear();
         }
@@ -696,25 +737,31 @@ public sealed class BellowsClient : IAsyncDisposable
                         _closeDetail = null;
                         welcome = new TaskCompletionSource<ServerInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
                         _welcomeTcs = welcome;
-                        Volatile.Write(ref _state, 0);
+                        _handshaking = true; // still non-open to callers: no PUB/SUB before WELCOME + replay
                         _pump = Task.Run(PumpAsync);
                     }
                     // PROTOCOL §4: only START is legal pre-WELCOME — replay strictly after it.
                     await welcome.Task.WaitAsync(_opts.ConnectTimeout + _opts.ConnectTimeout)
                                   .ConfigureAwait(false);
                     lock (_lock)
+                    {
                         ReplaySubsLocked();
+                        _handshaking = false;
+                        Volatile.Write(ref _state, 0); // open BEFORE OnReconnected so publishing inside it works
+                    }
                     _opts.OnReconnected?.Invoke();
                     return;
                 }
                 catch (OperationCanceledException)
                 {
                     s?.Dispose();
+                    lock (_lock) _handshaking = false;
                     return; // disposed mid-flight
                 }
                 catch (Exception)
                 {
                     s?.Dispose();
+                    lock (_lock) _handshaking = false;
                     Volatile.Write(ref _state, 1);
                     if (_lifetime.IsCancellationRequested)
                         return;
@@ -726,6 +773,7 @@ public sealed class BellowsClient : IAsyncDisposable
         }
         finally
         {
+            lock (_lock) _handshaking = false;
             Volatile.Write(ref _reconnecting, 0);
         }
     }
@@ -736,25 +784,25 @@ public sealed class BellowsClient : IAsyncDisposable
     {
         foreach ((uint sid, var rec) in _subs)
         {
-            uint subjAlias = EnsureAliasLocked(rec.Subject);
-            uint queueAlias = rec.Queue is null ? 0 : EnsureAliasLocked(rec.Queue);
+            uint subjAlias = EnsureAliasLocked(rec.Subject, internalSend: true);
+            uint queueAlias = rec.Queue is null ? 0 : EnsureAliasLocked(rec.Queue, internalSend: true);
             byte[] buf = new byte[Bwp.FrameHeaderSize + SubFixed.WireSize];
             var w = new BinWriter(buf);
             Frames.WriteSub(ref w, sid,
                 SubjectRef.OfAlias(subjAlias),
                 rec.Queue is null ? SubjectRef.None : SubjectRef.OfAlias(queueAlias));
-            SendLocked(buf, w.Position);
+            SendInternalLocked(buf, w.Position);
         }
         foreach ((uint sid, var rec) in _spanSubs) // P3 span lane replays sid-stable like the rest
         {
-            uint subjAlias = EnsureAliasLocked(rec.Subject);
-            uint queueAlias = rec.Queue is null ? 0 : EnsureAliasLocked(rec.Queue);
+            uint subjAlias = EnsureAliasLocked(rec.Subject, internalSend: true);
+            uint queueAlias = rec.Queue is null ? 0 : EnsureAliasLocked(rec.Queue, internalSend: true);
             byte[] buf = new byte[Bwp.FrameHeaderSize + SubFixed.WireSize];
             var w = new BinWriter(buf);
             Frames.WriteSub(ref w, sid,
                 SubjectRef.OfAlias(subjAlias),
                 rec.Queue is null ? SubjectRef.None : SubjectRef.OfAlias(queueAlias));
-            SendLocked(buf, w.Position);
+            SendInternalLocked(buf, w.Position);
         }
         if (_pendLen != 0)
             FlushPendingLocked();

@@ -1,0 +1,436 @@
+# Bellows Streams — durable log, consumers, and replay on top of Bellows
+
+Status: **PLAN — Phase 2 design frozen 2026-12-23.** Sibling doc for the v1 broker
+([DESIGN.md](DESIGN.md)); answers DESIGN.md §13 risk 7 ("persistence needs its own design doc").
+M2.0 is landed (this doc + two additive `Bellows.Client` fixes with regression tests); M2.1–M2.6
+are the implementation milestones below.
+
+## 1. Problem and boundary
+
+`bell` is a stateless, at-most-once router: once a PUB is delivered it is gone. Several uses of
+Bellows (a drawing board whose strokes must survive every tab closing, an order stream a consumer
+may restart over, an audit trail) need **durable, replayable, acknowledged** subjects — the
+JetStream role NATS fills — without turning the broker into a disk-backed server.
+
+Streams is a **sidecar product** that consumes the broker like any other client:
+
+```
+publishers ──BWP──▶ bell serve ──BWP──▶ bstreams (ingest subscription[s])
+                                             │  segmented log on local disk
+                      consumers ◀──BWP───────┘  ($STREAM.* control subjects, pull + push)
+```
+
+- **`bell` does not change.** No `$STREAM` routing in the broker, no storage in the broker, no new
+  BWP frame kind. The broker's `>` wildcard already delivers what Streams needs.
+- **`Anvil` does not change.** Streams consumes the pinned toolkit (`AnvilSharp.Toolkit` 0.1.3,
+  `AnvilSharp.Toolkit.CodeGen` 0.1.2 — already in `Directory.Packages.props`): `MemoryMap`,
+  `SimdSpan.Crc32`, `[NativeStruct]` codecs, `MpMcRing`, `NativeBlock`, `BinWriter`/`BinReader`.
+- **Disk persistence is honest about its layer.** The broker ingress is still at-most-once (see
+  §3); the log survives process crash/`kill -9`; consumer delivery is at-least-once.
+
+## 2. Shape (projects inside the `bellows` repo)
+
+| Project | Purpose |
+|---|---|
+| `src/Bellows.Streams` | storage & engine library: segments, ingest rings, writer thread, consumer leases/pumps, API handlers, config. Needs `AnvilSharp.Toolkit` and `AnvilSharp.Toolkit.CodeGen` (`OutputItemType="Analyzer" ReferenceOutputAssembly="false"`) like `Bellows.csproj` for `[NativeStruct]` source-gen. |
+| `src/Bellows.Streams.Client` | C# SDK over `Bellows.Client` (project reference — `Bellows.Client` is deliberately not on NuGet, which is why the SDK lives in-repo). |
+| `tools/Bellows.Streams` | `bstreams` CLI, NativeAOT (`<PublishAot>true</PublishAot>`, `<AssemblyName>bstreams</AssemblyName>` → `bstreams` / `bstreams.exe`). |
+| `tests/Bellows.Streams.Tests` | xUnit unit/integration tests (overrides and temp-dir rules in §10). |
+| `tests/Bellows.Streams.AotSmoke` | NativeAOT smoke exe (plain Exe like `Bellows.AotSmoke`). |
+| `docs/STREAMS.md` | this contract. |
+
+Add the projects to `Bellows.slnx` under the matching `/src/`, `/tools/`, `/tests/` folders (sorted
+style matches the existing entries).
+
+Release and packaging stay separate from `bell`: **do not modify** `release.yml`, `install.sh`,
+`install.ps1`, or `bell` packaging. `bstreams` ships through a new
+`.github/workflows/release-streams.yml` triggered on `bstreams-v*` tags (does not match
+`release.yml`'s `v*` filter).
+
+## 3. Semantics contract
+
+| Stage | Guarantee | Failure mode surfaced |
+|---|---|---|
+| publisher → broker → `bstreams` ingest | **at-most-once** | A disconnect/drop before the log append cannot be recovered from `bell` (it never stored it). Surfaced as per-stream counters (`ingested`, `droppedIngest`, `gapMarkers`) and **gap-marker records** appended by the engine on broker reconnect. |
+| log on disk | durable across process crash / `kill -9` | mmap pages already in kernel page cache survive process death; `msync(MS_SYNC)` + `fsync` bounds the power-loss window to the configured sync interval (`syncMs`, default 50 ms). Valid prefix recovered by CRC scan on startup. |
+| `bstreams` → consumers | **at-least-once** (pull + push with acks) | Redelivery after lease expiry / NACK / ack wait timeout; same `seq` may be delivered more than once (carries `Redelivered` flag). `ackPolicy: none` push is explicit at-most-once. |
+
+Additional invariants:
+
+- **One stream append per publish per stream.** A stream's `subjects` patterns are validated at
+  config load to be pairwise **non-overlapping** (a pure token-level wildcard overlap checker:
+  `*` matches one token, `>` matches one-or-more/trailing), so a publish can match at most one
+  subscription pattern of a given stream — no heuristic payload dedupe. Overlap **between
+  different streams** is allowed and means fan-out copies into each stream's log.
+- **Reserved prefixes are never ingested.** On ingest, subjects starting with the configured
+  `apiPrefix` (default `$STREAM.`), `_INBOX.`, or `$SYS.` are skipped. The broker's `>` matches
+  all of these (the router has no `$` filter), so a stream configured with `subjects: [">"]`
+  would otherwise ingest its own API replies and loop forever. Gap markers use the internal
+  subject `$STREAM.GAP` and are appended by the engine only — never accepted from the wire.
+- **Order.** Per stream, records are sequenced strictly `1..N` and appended in delivery order.
+  Subjects/payloads are opaque bytes; JSON control endpoints are the only place JSON appears.
+- **Names.** Stream and consumer names match `^[A-Za-z0-9_-]{1,64}$` (rejecting anything that
+  could traverse paths).
+
+## 4. Storage engine (M2.1)
+
+### 4.1 Directory layout
+
+```
+<dataDir>/
+  bstreams.lock                     OS lock held exclusively while serving (exit 3 if held)
+  streams/<NAME>/seg-<20-digit>.bst fixed-size preallocated segments
+  consumers/<STREAM>/<NAME>.json    durable consumer definition (ack policy, filter, push opts)
+  consumers/<STREAM>/<NAME>.cur     durable consumer cursor (ackSeq / ackFloor)
+```
+
+- `bstreams.lock` is a `FileStream` opened `FileShare.None` — the same idiom as `bell`'s serve
+  lock. A second `serve` on the same data directory exits **3**.
+- Ephemeral consumers **never** create `.json`/`.cur` files on disk (they live in memory and
+  expire on inactivity).
+- Cursor/consumer metadata writes are atomic: write to a temp file then
+  `File.Move(tmp, target, overwrite: true)`.
+
+### 4.2 Anvil `MemoryMap` facts the design relies on
+
+Verified against the toolkit (`anvil/src/Anvil/IO/MemoryMap.cs`):
+
+- `MemoryMap` maps **pre-existing, non-empty** files only (`OpenRead(path)` read-only,
+  `OpenReadWrite(path)` for append). File size is fixed at map time; no public `ftruncate`.
+- `AsSpan()` returns `Span<byte>` even for read-only maps — **never write to an `OpenRead` span**.
+- `AsSpan()` casts length to `int`: keep `segmentBytes` far below `int.MaxValue` — default
+  **64 MiB**, hard cap **1 GiB**.
+- `Flush()` is `msync(MS_SYNC)` / `FlushViewOfFile` **without `fsync`**, and `Dispose()` does not
+  flush. Pair `map.Flush()` with `FileStream.Flush(true)` on a `FileStream` kept open with
+  `FileShare.ReadWrite | FileShare.Delete` to get the disk barrier.
+- Segment creation: `FileStream` with `SetLength(segmentBytes)` + `Flush(true)` before mapping.
+- Never truncate on crash. Logical `writeOffset` lives in the segment header/scan; the scanner
+  validates `SimdSpan.Crc32` over records to find the last contiguous valid record on startup,
+  and the next append overwrites slack bytes after it.
+
+### 4.3 On-disk format (`[NativeStruct]` headers, explicit LE `WriteTo`/`ReadFrom`)
+
+All multi-byte scalars are little-endian (Anvil `BinWriter`/`BinReader` default). `[NativeStruct]`
+rules: public fields only, top-level partial struct, primitive scalars only — strings/arrays live
+after the fixed struct in the record body.
+
+**SegmentHeader — 64 bytes** at offset 0 of every `seg-<index>.bst`:
+
+| Field | Size | Notes |
+|---|---|---|
+| `Magic` | 4 | `"BST1"` / package constant |
+| `Version` | 4 | format version (1) |
+| `Size` | 4 | segment capacity (`segmentBytes`) |
+| `SegmentIndex` | 8 | monotonic 0-based file index |
+| `FirstSeq` | 8 | logical first sequence in this segment |
+| `LastSeq` | 8 | logical last committed sequence (updated on commit) |
+| `WriteOffset` | 4 | end offset of the last valid contiguous record |
+| `CreatedUnixMs` | 8 | creation timestamp |
+| `Flags` | 4 | reserved (0) |
+| `HeaderCrc32` | 4 | `SimdSpan.Crc32` over the prefix bytes before this field |
+| reserved | 12 | zero; pads to 64 bytes |
+
+**RecordHeader — 40 bytes**, at `WriteOffset`, immediately before the record body:
+
+| Field | Size | Notes |
+|---|---|---|
+| `Magic` | 4 | per-record magic |
+| `Crc32` | 4 | `SimdSpan.Crc32` over bytes `[8 .. RecordLen)` (excludes Magic+Crc itself) |
+| `Seq` | 8 | per-stream sequence 1..N |
+| `TimestampUnixMs` | 8 | ingest/append wall-clock timestamp |
+| `SubjectLen` | 4 | subject bytes length |
+| `ReplyToLen` | 4 | reply-to bytes length (0 = none) |
+| `PayloadLen` | 4 | payload bytes length |
+| `RecordFlags` | 4 | bit 0 `Gap = 1` (engine-generated gap marker; subject `$STREAM.GAP`, empty payload), other bits reserved |
+
+Body layout: `subject bytes | replyTo bytes (if any) | payload bytes`. Total record length
+(`40 + SubjectLen + ReplyToLen + PayloadLen`) is padded to **8-byte alignment**; padding bytes are
+zero and included in the record length/CRC coverage consistently.
+
+### 4.4 Retention and cached maps
+
+- Retention deletes the oldest **sealed** segments only, never the active segment, and only after
+  closing any cached `MemoryMap` for that segment under the stream's read lock before
+  `File.Delete` (Windows cannot delete mapped files; Linux would keep the inode alive otherwise).
+- A consumer cursor that falls below the new `FirstSeq` is clamped to `FirstSeq` and the number
+  of skipped records is reported via the `skipped` field on fetch/ack responses.
+
+### 4.5 Read path
+
+Segments keep a per-stream offset index (`seq → segment, offset`) so `ReadRecordAt(seq)` is O(1)
+(needed by push redelivery and pull fetches). Reads validate the record CRC; a bad tail record is
+treated as uncommitted.
+
+## 5. Ingest and runtime (M2.2)
+
+### 5.1 Config `streams.json`
+
+`System.Text.Json` **source-generated** `JsonSerializerContext` (no reflection, no
+`System.IO.Pipelines`). Parse failure / invalid pattern / overlapping patterns within a stream
+are startup errors (exit 2 usage/config). Shape:
+
+```jsonc
+{
+  "apiPrefix": "$STREAM.",
+  "segmentBytes": 67108864,      // 64 MiB default, max 1073741824 (1 GiB)
+  "syncMs": 50,                  // group-commit barrel (msync + fsync)
+  "streams": [
+    {
+      "name": "DRAW",
+      "subjects": ["draw.*.events"],
+      "maxBytes": 536870912,     // optional retention budget
+      "maxSegments": 64
+    }
+  ]
+}
+```
+
+CLI flags override env (`BSTREAMS_*`) override defaults.
+
+### 5.2 Subscriptions and ingest callback
+
+- One `SubscribeSpan` subscription per configured subject pattern; `sid → streamIndex` is an O(1)
+  array lookup. `BellowsClient` replays subscriptions with the **same sids** on reconnect, so the
+  mapping survives reconnects unchanged.
+- The callback runs on the single broker pump thread: **no `await`, no file I/O, no GC
+  allocation**. It copies the live wire view (or for the copied lane, the payload) into
+  preallocated native size-class buffers (`NativeBlock` backing arrays + `MpMcRing<nint>` free
+  lists) and offers an `IngestItem` into `MpMcRing<IngestItem>` via `TryEnqueue`. If the ring is
+  full it **drops and increments `droppedIngest`** — it never blocks the pump into a broker
+  `SLOW_CONSUMER` close.
+- Reserved prefixes (`apiPrefix`, `_INBOX.`, `$SYS.`) are filtered at ingest before enqueue.
+
+### 5.3 Writer thread and group commit
+
+A dedicated writer thread drains `MpMcRing<IngestItem>`:
+
+1. Assigns per-stream `seq` `1..N` in arrival order.
+2. Computes `SimdSpan.Crc32` and copies the record into the active segment's `MemoryMap.AsSpan()`.
+3. Group-commits every `syncMs` (default ~50 ms): `map.Flush()` then `FileStream.Flush(true)`.
+4. Signals append TCS waiters (long-polls, push pumps) after commit/append.
+
+On broker reconnect (`OnReconnected`), the engine appends synthetic gap-marker records
+(`RecordFlags.Gap`, `$STREAM.GAP`) to every stream and increments `gapMarkers` — the honest
+"publisher traffic may have been lost while disconnected" marker. Never read gap markers from the
+wire.
+
+### 5.4 Broker health and lifetime
+
+Track broker health with periodic `PingAsync` probes plus `OnReconnected` / reconnect callbacks.
+**Never `await client.Closed` as process lifetime**: `BellowsClient.Closed` completes on the first
+fault even when `AutoReconnect = true` (it reports the failed session, not final process exit).
+Start the engine/disk recovery before/alongside the broker connect so the log is usable even while
+the broker is briefly unreachable; the API simply is not reachable until the broker connection is
+up (the control subjects ride BWP).
+
+## 6. API control surface (M2.3/M2.4)
+
+**Six fixed exact control subjects**, independent of stream/consumer counts (keeps API
+subscriptions at **6** regardless of how many streams exist, vs `MaxSubscriptions = 1024`). All
+live under the configurable `apiPrefix` (`$STREAM.` default):
+
+| Subject | Encoding | Purpose |
+|---|---|---|
+| `$STREAM.INFO` | request/reply JSON | streams, consumers, counters, broker health, segment state |
+| `$STREAM.CONSUMER.CREATE` | request/reply JSON | create durable (`ephemeral:false`, default) or ephemeral consumer, pull or push |
+| `$STREAM.CONSUMER.DELETE` | request/reply JSON | remove consumer (durable removes files; ephemeral always memory-only) |
+| `$STREAM.CONSUMER.FETCH` | request/reply binary, or JSON if first byte is `{` | pull batch (long-poll with `expiresMs`), piggyback cumulative `ackSeq`, optional `nack` flag |
+| `$STREAM.PUB` | request/reply binary | confirmed publish: reply reports `seq` after append, `sync:true` after msync+fsync; optional `msgId` dedupe in a bounded `FlatMap<ulong,…>` window |
+| `$STREAM.ACK` | fire-and-forget binary | single fixed ack subject; also used as `DELIVER.replyTo` for push deliveries |
+
+- Every response is published with `BellowsClient.PublishInline(replyTo, …)` — server replies to
+  one-shot inboxes must never burn REG alias slots (§8).
+- Request/reply uses `replyTo` from the incoming PUB (`msg.ReplyTo`). No request creates a
+  server-side inbox subscription.
+- **`--api-token`**: optional token checked constant-time on mutating/admin endpoints (`PUB`,
+  `CONSUMER.CREATE/DELETE`; documented as producer/consumer metadata, since the broker itself has
+  no per-subject ACLs). Read endpoints can be scoped similarly; document the boundary honestly —
+  broker-level auth (`--token`) authenticates connections, not subjects.
+- Consumer leases and long-poll state live in memory per process; durable consumers reload from
+  `.json`/`.cur` on startup. `expiresMs` long-polls park waiters on the per-stream append signal
+  and never block the API pump; completion is guarded with `Interlocked.CompareExchange` so the
+  reply publishes exactly once (`PublishInline(replyTo, …)`).
+
+### 6.1 Pull consumers
+
+- Durable state = `ackSeq` (last cumulative acked seq, 0 initially) + **serial lease**
+  `(fromSeq, toSeq, deadline)` — at most **one outstanding batch per consumer**, so no bitmaps.
+- `Fetch` explicitly acks previous batch via cumulative `ackSeq` (clamped `≤ stream.lastSeq` so a
+  bogus ack cannot skip future records) and starts the next lease `fromSeq = ackSeq+1`, `toSeq =
+  min(ackSeq+maxMessages, lastSeq)`, filtering by `filterSubject` (skipped records are never
+  needed by the consumer, so the cumulative ack `toSeq` stays exact).
+- `filterSubject` is matched with the same token wildcard matcher as stream subjects.
+- Lease expiry or `nack` flag → redeliver from `ackSeq+1` with the `Redelivered` flag; per-record
+  delivery attempt count increments (`attempts`).
+- `start` creates from `first` (default: stream `firstSeq`), `last`/`new` (lastSeq at create), or
+  `seq:N`. Ephemeral consumers expire after an inactivity timeout (no fetches/acks/open pushes).
+
+### 6.2 Push consumers
+
+- Push consumers read **only from the log** too — no live-sub handoff race. Per-consumer pump is
+  woken by append/ack signals plus a bounded tick.
+- Delivery envelope is published binary via
+  `PublishInline(deliverSubject, envelopeBytes, replyTo: "$STREAM.ACK")`. Client messages expose
+  `replyTo` (already `BellowsMessage.ReplyTo` in C# and `msg.replyTo` in `bellows-ts`), so acks
+  go to the single constant `$STREAM.ACK` subject (one cached alias in both clients).
+- `filterSubject`-skipped records advance the cursor without delivery.
+- Flow control: bounded `maxInFlight` and `maxInFlightBytes`; pause push when full — a slow
+  browser/client must never trigger a broker `SLOW_CONSUMER` close. Track `inFlightSet`
+  (`HashSet<ulong>` of unacked seqs) + `pumpCursor`; advance `ackFloor` while
+  `ackFloor < pumpCursor && !inFlightSet.Contains(ackFloor + 1)` (skipped seqs are skipped
+  automatically).
+- Redelivery on timer tick: entries with `now - lastDeliveredMs >= ackWaitMs` are re-read by O(1)
+  `ReadRecordAt(seq)` and re-published with `Redelivered` and `attempts + 1`; optional
+  `maxDeliveries` drops/parks the record with a per-consumer counter.
+- `ackPolicy: "none"` → at-most-once push (no in-flight tracking).
+- Durable push consumers debounce-persist `ackFloor` to `.cur`; ephemeral push consumers are
+  memory-only and expire on inactivity.
+- Envelope fields (binary codecs defined in M2.4): stream, consumer, `seq`, timestamp, subject,
+  replyTo (optional), payload, flags (`Redelivered`), attempts.
+
+## 7. Client SDKs (M2.3 pull / M2.4 push)
+
+### 7.1 C# `StreamsClient` (`src/Bellows.Streams.Client`)
+
+- Built over `BellowsClient` with **one muxed persistent inbox**: `client.Subscribe("_INBOX.streams.<hex>")`
+  once, with `requestId` correlation inside request/response bodies. Do **not** use
+  `BellowsClient.RequestAsync` per call: it `Subscribe`s a fresh `_INBOX.<guid>` each call and
+  `EnsureAliasLocked` burns one permanent REG alias per call. Server replies with `PublishInline`;
+  client acks through the constant `$STREAM.ACK` subject.
+- Surface: `FetchAsync`, `AckAsync`, `NackAsync`, `CreateConsumerAsync` (durable & ephemeral),
+  `PublishAsync`, and `ConsumeAsync` async iterator (auto-acks after the yield advances cleanly;
+  loop uses server long-poll so it never busy-spins).
+- Push helper: subscribe `deliverSubject` with `client.Subscribe` so `AutoReconnect` replays it;
+  handler acks/nacks via binary frames to `$STREAM.ACK`.
+- Gate: run against a server configured with `AliasMax` very small (e.g. 100) to prove zero
+  per-request alias burn without reflection.
+
+### 7.2 `bellows-ts/streams` (in the `bellows-ts` repo)
+
+- `src/streams.ts` + `"./streams"` export subpath; pure TS `DataView` codecs (browser-safe bundle —
+  same purity discipline as the main client).
+- TS `client.request()` already uses an inline inbox (no inbox alias burn), so TS pull `fetch` can
+  use `client.request` directly or a muxed inbox; `ack` publishes binary to constant `$STREAM.ACK`
+  (one cached alias).
+- Push subscribe parses the binary `PushEnvelope` via `DataView` and auto-acks/nacks after the
+  handler promise settles: `Promise.resolve(handler(...)).then(ack, nack)`.
+- Push subscription uses the underlying client's normal `Subscribe` so auto-reconnect replays it.
+- Gate: live `bell` + `bstreams` tests over both native WebSocket (browser build) and TCP.
+
+## 8. Dogfood fixes to `Bellows.Client` (M2.0 — landed)
+
+Both are additive and landed with regression tests in
+`tests/Bellows.Tests/Runtime/ClientAdditionsTests.cs`; all pre-existing tests remain unmodified.
+
+1. **`PublishInline(string subject, ReadOnlySpan<byte> payload = default, string? replyTo = null)`** —
+   `PublishCore` gained an `aliasSubject` flag; `Publish`/`PublishBatched` pass `true` and produce
+   byte-identical frames to before; `PublishInline` writes `SubjectRef.OfInline(Encoding.UTF8.GetBytes(subject))`
+   with no REG frame. Without it, every reply to a one-shot `_INBOX.<guid>` permanently consumed
+   an `AliasMax` slot (default 1M, never evicted).
+2. **Reconnect pre-WELCOME window** — while a reconnect attempt is attached but has not finished
+   `WELCOME` + `ReplaySubsLocked()`, the client stays non-open (`_state != 0`) so `Publish`/`Subscribe`
+   throw `ConnectionClosedException` instead of writing frames pre-START/pre-WELCOME; handshake
+   control frames (`START`, `PONG`, replay `REG`/`SUB`) use an internal send gate. `_state` flips
+   to `0` **before** `OnReconnected` fires so publishing inside the callback works. (Publishing
+   inside `OnReconnected` is how the SDK and `bstreams` announce recovery.)
+
+## 9. `bstreams` CLI and process contract (M2.5)
+
+```
+bstreams serve --data <dir> --connect host:port [--config streams.json] [--token ...] [--api-token ...]
+bstreams info    --connect host:port [--api-token ...]
+bstreams pub     --subject <s> --payload <...>                # raw broker publish (passive ingest)
+bstreams pub     --stream <NAME> --payload <...> [--sync]    # confirmed $STREAM.PUB; prints seq
+bstreams tail    --stream <NAME> [--ephemeral]               # ConsumeAsync print, auto-ack
+bstreams consumers --connect host:port                        # list consumers via $STREAM.INFO
+```
+
+- Precedence: CLI flag > env (`BSTREAMS_*`) > default.
+- Exit codes: **0** clean drain, **1** fatal, **2** usage/config/unreachable, **3** data-dir lock
+  held.
+- Signal handling: hold `PosixSignalRegistration` in `using` locals (repo lesson: a finalized
+  registration lets SIGTERM kill the process with rc=143 instead of a graceful drain returning 0).
+- Goodbye path: stop accepting API requests, drain ingest ring + writer, flush/fsync segments,
+  remove ephemeral consumers, dispose client/engine cleanly.
+- Start engine/disk recovery before/alongside broker connect.
+- `tail` uses an ephemeral consumer by default and deletes it on Ctrl-C (server also reaps leaked
+  ephemerals on inactivity).
+
+## 10. `bellows-draw` integration (M2.6)
+
+- Example `streams.json` adds a `DRAW` stream with `subjects: ["draw.*.events"]` — matches only
+  strokes + clears. This is why Phase 1 keeps cursors on `draw.<s>.cursor`, presence on
+  `draw.<s>.presence`, snapshots on `draw.<s>.snapshot`; none of those are recorded.
+- Extend the `draw.<s>.events` event envelope with an event id (`eid`, unique per published board
+  event alongside the stroke `id`): needed to dedupe live-vs-replay overlap.
+- `bellows-ts/streams` browser flow for session `s`:
+  1. Create an **ephemeral pull consumer** (`start: 'all'`, `filterSubject: 'draw.<session>.events'`)
+     and capture `firstSeq` from the create response.
+  2. Buffer live `draw.<session>.events` messages arriving while replaying.
+  3. Replay the consumer from `firstSeq` → apply in order to a fresh `SessionStore` board.
+  4. Drain buffered live events deduped by `eid` (bounded `Set` of applied ids), then hand the
+     board to the live pump.
+  5. Delete the ephemeral consumer when leaving the board; server also reaps leaked consumers on
+     inactivity. Verify disk hygiene: no `.json`/`.cur` files left behind per join.
+- Auto-detect Streams at startup: request `$STREAM.INFO` with a short timeout (~800 ms) or an
+  explicit `?streams=0` flag. Reachable → Streams replay; unreachable → existing Phase 1
+  peer-snapshot path. Both modes have zero relay process.
+- Killer e2e (must be a real gate, not a smoke):
+  - Browser A draws strokes → all tabs closed (zero browsers online) → browser B opens a fresh
+    URL `?session=abc` later → the board reappears from the `bstreams` disk log with no peers
+    present.
+  - Concurrent writes during replay converge to an identical state hash.
+  - `bstreams` `kill -9` + restart recovery preserves confirmed records.
+  - Ephemeral consumer disk hygiene (no leftover consumer files).
+
+## 11. Testing and CI gates (M2.5/M2.6)
+
+- `tests/Bellows.Streams.Tests`: xUnit; **must** override `<IsAotCompatible>false</IsAotCompatible>`
+  and `<EnableTrimAnalyzer>false</EnableTrimAnalyzer>` (inherited `Directory.Build.props` sets
+  both `true`, plus Release `TreatWarningsAsErrors`), and add `AssemblyInfo.cs` with
+  `[assembly: CollectionBehavior(DisableTestParallelization = true)]` because
+  `NativeBlock.LiveBlocks` is a process-wide canary. Each test uses its own temp dir and cleans it
+  in `finally`.
+- `tests/Bellows.Streams.AotSmoke`: NativeAOT plain Exe exercising storage/codec/client paths.
+- `scripts/streams-check.sh` (real NativeAOT `bell` + `bstreams`, isolated `TMPDIR` per `bell`,
+  dynamic ports, readiness by polling `bstreams info`):
+  - `kill -9` recovery with `$STREAM.PUB --sync` confirmed publishes → deterministic zero-loss
+    assertion.
+  - `>` loop prevention with `$STREAM.`/`_INBOX.` chatter (no self-ingest).
+  - Consumer redelivery (lease expiry / NACK / ack wait) and push flow-control behavior.
+  - SIGTERM drain exits 0.
+- CI: add new jobs `streams-tests`, `streams-aot-smoke` (3 RIDs), and `streams-e2e` (ubuntu-24.04
+  running `scripts/streams-check.sh`); leave all pre-existing CI jobs and steps untouched.
+- Local suites after M2.0 edits: `dotnet build Bellows.slnx -c Release`, `dotnet test
+  tests/Bellows.Tests -c Release`, `dotnet test tests/Bellows.Messaging.Tests -c Release`,
+  `dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64` and run the smoke.
+
+## 12. Non-goals / deferred
+
+- No broker changes (`bell` stays stateless); no changes to Anvil; no `Directory.Packages.props`
+  bump.
+- Single sidecar instance per data directory (enforced by `bstreams.lock`); no multi-node
+  replication or cross-node stream redelivery in Phase 2 (broker mesh remains at-most-once).
+- No TLS inside `bstreams`; broker/TLS termination is the broker's / operator's layer.
+- No subject-level broker ACLs; `--api-token` documents the sidecar-side boundary only.
+- No log compaction beyond retention segment deletion; no transactions, no exactly-once delivery
+  (dedupe window on `$STREAM.PUB` `msgId` is bounded and opt-in).
+
+## 13. Milestone checklist
+
+| Milestone | Deliverable |
+|---|---|
+| **M2.0** (done) | `docs/STREAMS.md`; `PublishInline`; reconnect pre-WELCOME state window; regression tests; all pre-existing suites green ×3 + AotSmoke. |
+| **M2.1** | Segmented `MemoryMap` storage engine: headers, CRC scan recovery, group commit, retention, `ReadRecordAt`. |
+| **M2.2** | Config source-gen, wildcard non-overlap validation, non-blocking ingest rings + writer thread, gap markers, broker health probes. |
+| **M2.3** | 6-subject API, pull consumers + leases/long-poll, confirmed `$STREAM.PUB` + dedupe, C# `StreamsClient` with muxed inbox; tiny-`AliasMax` test. |
+| **M2.4** | Push consumers + flow control/redelivery; C# push helper; `bellows-ts/streams` subpath with binary codecs and auto-ack; WS + TCP live tests. |
+| **M2.5** | `bstreams` CLI verbs/signals/exit codes; Streams test + AotSmoke projects; `scripts/streams-check.sh`; new CI jobs; `release-streams.yml`. |
+| **M2.6** | `bellows-draw` Streams integration: `DRAW` stream config, ephemeral replay consumer + live buffering/dedupe, auto-detect fallback, no-peers-replay killer e2e + crash/disk hygiene. |
+
+## 14. Change notes
+
+- 2026-12-23 — initial document (M2.0), collected from the approved Phase 2 brief. Landed in the
+  same milestone: additive `BellowsClient.PublishInline` and the reconnect handshake state gate
+  (`src/Bellows.Client/BellowsClient.cs`), with regression coverage in
+  `tests/Bellows.Tests/Runtime/ClientAdditionsTests.cs`.
