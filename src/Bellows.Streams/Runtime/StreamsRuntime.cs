@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Text;
 using Anvil.Collections;
 using Bellows.Client;
+using Bellows.Streams.Api;
 using Bellows.Streams.Config;
 using Bellows.Streams.Storage;
 
@@ -15,7 +17,28 @@ public sealed record StreamsRuntimeOptions
     /// <summary>0 = decayed default profile ([256,128,64,32,16,8,4,2] slots per size class).</summary>
     public int IngestSlotsPerClass { get; init; }
     public TimeSpan HealthProbeInterval { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>Lease deadline for a pull Fetch batch (redelivered if not acked/NACKed in time).</summary>
+    public TimeSpan ConsumerLeaseDuration { get; init; } = TimeSpan.FromSeconds(30);
+    /// <summary>Inactivity timeout for ephemeral consumers (durable consumers never expire).</summary>
+    public TimeSpan EphemeralConsumerTimeout { get; init; } = TimeSpan.FromMinutes(1);
+    /// <summary>Bounded $STREAM.PUB msgId dedupe window per stream (0 disables dedupe).</summary>
+    public int PubDedupeCapacity { get; init; } = 1024;
+    /// <summary>Optional --api-token checked constant-time on mutating/admin control endpoints.</summary>
+    public string? ApiToken { get; init; }
 }
+
+internal sealed class PubOperation
+{
+    public int StreamIndex;
+    public byte[] Subject = [];
+    public byte[] ReplyTo = [];
+    public byte[] Payload = [];
+    public ulong MsgId;
+    public bool SyncRequested;
+    public TaskCompletionSource<PubResult> Completion = null!;
+}
+
+internal sealed record PubResult(bool Ok, ulong Seq, bool Synced, bool Deduplicated, string? Error);
 
 /// <summary>Per-stream monotonic sequence signal: completes waiters whenever Advance moves past
 /// their snapshot without holding a lock across awaits.</summary>
@@ -77,6 +100,12 @@ public sealed class StreamsRuntime : IDisposable
     private readonly BellowsClient.SpanDelivery _deliveryHandler;
     private readonly object _attachGate = new();
     private int[] _sidToStream = new int[64]; // sid -> streamIndex + 1 (0 = unmapped)
+    private readonly ConcurrentQueue<PubOperation> _pubOps = new();
+    private readonly StreamsApiServer _api;
+    private readonly FlatMap<ulong, ulong>[]? _dedupeMaps;
+    private readonly Queue<ulong>[]? _dedupeOrder;
+    private readonly int _dedupeCapacity;
+    private readonly List<(int StreamIndex, ulong Seq, bool Deduplicated, TaskCompletionSource<PubResult> Completion)> _pendingSync = [];
 
     private BellowsClient? _client;
     private CancellationTokenSource? _healthCts;
@@ -135,6 +164,13 @@ public sealed class StreamsRuntime : IDisposable
             _commitSignals[i] = new SeqSignal();
         }
 
+        if (options.ConsumerLeaseDuration <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "ConsumerLeaseDuration must be > 0");
+        if (options.EphemeralConsumerTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "EphemeralConsumerTimeout must be > 0");
+        if (options.PubDedupeCapacity < 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "PubDedupeCapacity must be >= 0");
+
         _pool = new IngestBufferPool(options.IngestMaxBytes, options.IngestSlotsPerClass);
         try
         {
@@ -145,6 +181,18 @@ public sealed class StreamsRuntime : IDisposable
             _pool.Dispose();
             throw;
         }
+        _dedupeCapacity = options.PubDedupeCapacity;
+        if (_dedupeCapacity > 0 && _streams.Length > 0)
+        {
+            _dedupeMaps = new FlatMap<ulong, ulong>[_streams.Length];
+            _dedupeOrder = new Queue<ulong>[_streams.Length];
+            for (int i = 0; i < _streams.Length; i++)
+            {
+                _dedupeMaps[i] = new FlatMap<ulong, ulong>((nuint)Math.Min(_dedupeCapacity, 64));
+                _dedupeOrder[i] = new Queue<ulong>();
+            }
+        }
+        _api = new StreamsApiServer(this, storage, options);
         _deliveryHandler = OnDelivery;
         _writer = new Thread(WriterLoop)
         {
@@ -152,6 +200,32 @@ public sealed class StreamsRuntime : IDisposable
             Name = "bellows-streams-writer",
         };
         _writer.Start();
+    }
+
+    internal bool TryGetStreamIndex(string name, out int index) => _streamIndexByName.TryGetValue(name, out index);
+
+    /// <summary>Queue a confirmed $STREAM.PUB on the writer thread; writer assigns seq, applies
+    /// the bounded msgId dedupe window, and (when sync requested) waits for msync+fsync.</summary>
+    internal Task<PubResult> PublishConfirmed(int streamIndex, byte[] subject, byte[] replyTo, byte[] payload,
+        ulong msgId, bool syncRequested)
+    {
+        if (Volatile.Read(ref _stopping) != 0)
+            return Task.FromResult(new PubResult(false, 0, false, false, "runtime stopping"));
+        if ((uint)streamIndex >= (uint)_streams.Length)
+            return Task.FromResult(new PubResult(false, 0, false, false, "unknown stream"));
+        var tcs = new TaskCompletionSource<PubResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pubOps.Enqueue(new PubOperation
+        {
+            StreamIndex = streamIndex,
+            Subject = subject,
+            ReplyTo = replyTo,
+            Payload = payload,
+            MsgId = msgId,
+            SyncRequested = syncRequested,
+            Completion = tcs,
+        });
+        Wake();
+        return tcs.Task;
     }
 
     // ------------------------------------------------------------------ client wiring
@@ -204,6 +278,7 @@ public sealed class StreamsRuntime : IDisposable
             }
         }
 
+        _api.Attach(client);
         // SUB frames are ordered before the PING frame on the socket; a PONG proves the broker
         // processed every subscription before we report readiness (publish-before-SUB = legal drop).
         if (!await client.PingAsync(ct).ConfigureAwait(false))
@@ -366,6 +441,7 @@ public sealed class StreamsRuntime : IDisposable
     {
         long lastCommit = Environment.TickCount64;
         bool dirty = false;
+        bool forceCommit = false;
         try
         {
             while (true)
@@ -432,16 +508,23 @@ public sealed class StreamsRuntime : IDisposable
                     }
                 }
 
+                while (_pubOps.TryDequeue(out PubOperation? op))
+                {
+                    ProcessPubOperation(op, ref dirty, ref forceCommit);
+                }
+
                 long now = Environment.TickCount64;
-                if (dirty && (stopping || now - lastCommit >= _config.SyncMs))
+                if (dirty && (stopping || forceCommit || now - lastCommit >= _config.SyncMs))
                 {
                     for (int i = 0; i < _streams.Length; i++)
                     {
                         _streams[i].Commit();
                         _commitSignals[i].Advance(_streams[i].LastCommittedSeq);
                     }
+                    CompletePendingSyncs();
                     lastCommit = now;
                     dirty = false;
+                    forceCommit = false;
                 }
                 if (stopping) break;
 
@@ -461,7 +544,110 @@ public sealed class StreamsRuntime : IDisposable
         catch (Exception ex)
         {
             _writerFault ??= ex;
+            FailPendingPubs(ex.Message);
         }
+    }
+
+    private void ProcessPubOperation(PubOperation op, ref bool dirty, ref bool forceCommit)
+    {
+        try
+        {
+            if ((uint)op.StreamIndex >= (uint)_streams.Length)
+            {
+                op.Completion.TrySetResult(new PubResult(false, 0, false, false, "unknown stream"));
+                return;
+            }
+            StreamLog log = _streams[op.StreamIndex];
+            if (op.MsgId != 0 && _dedupeMaps is not null)
+            {
+                FlatMap<ulong, ulong> map = _dedupeMaps[op.StreamIndex];
+                if (map.TryGetValue(op.MsgId, out ulong existing))
+                {
+                    bool synced = log.LastCommittedSeq >= existing;
+                    if (op.SyncRequested && !synced)
+                    {
+                        _pendingSync.Add((op.StreamIndex, existing, true, op.Completion));
+                        forceCommit = true;
+                    }
+                    else
+                    {
+                        op.Completion.TrySetResult(new PubResult(true, existing, synced, true, null));
+                    }
+                    return;
+                }
+            }
+            ulong seq;
+            try
+            {
+                seq = log.Append(op.Subject, op.ReplyTo, op.Payload, RecordFlags.None, null);
+            }
+            catch (RecordTooLargeException ex)
+            {
+                op.Completion.TrySetResult(new PubResult(false, 0, false, false, ex.Message));
+                return;
+            }
+            _appendSignals[op.StreamIndex].Advance(seq);
+            Interlocked.Increment(ref _ingested);
+            dirty = true;
+
+            if (op.MsgId != 0 && _dedupeMaps is not null)
+            {
+                FlatMap<ulong, ulong> map = _dedupeMaps[op.StreamIndex];
+                Queue<ulong> order = _dedupeOrder![op.StreamIndex];
+                map.TryAdd(op.MsgId, seq);
+                order.Enqueue(op.MsgId);
+                while (order.Count > _dedupeCapacity)
+                {
+                    ulong old = order.Dequeue();
+                    map.Remove(old);
+                }
+            }
+
+            if (op.SyncRequested)
+            {
+                if (log.LastCommittedSeq >= seq)
+                {
+                    op.Completion.TrySetResult(new PubResult(true, seq, true, false, null));
+                }
+                else
+                {
+                    _pendingSync.Add((op.StreamIndex, seq, false, op.Completion));
+                    forceCommit = true;
+                }
+            }
+            else
+            {
+                op.Completion.TrySetResult(new PubResult(true, seq, log.LastCommittedSeq >= seq, false, null));
+            }
+        }
+        catch (Exception ex)
+        {
+            _writerFault ??= ex;
+            op.Completion.TrySetResult(new PubResult(false, 0, false, false, ex.Message));
+        }
+    }
+
+    private void CompletePendingSyncs()
+    {
+        if (_pendingSync.Count == 0) return;
+        for (int i = _pendingSync.Count - 1; i >= 0; i--)
+        {
+            var pending = _pendingSync[i];
+            if (_streams[pending.StreamIndex].LastCommittedSeq >= pending.Seq)
+            {
+                pending.Completion.TrySetResult(new PubResult(true, pending.Seq, true, pending.Deduplicated, null));
+                _pendingSync.RemoveAt(i);
+            }
+        }
+    }
+
+    private void FailPendingPubs(string error)
+    {
+        while (_pubOps.TryDequeue(out PubOperation? op))
+            op.Completion.TrySetResult(new PubResult(false, 0, false, false, error));
+        for (int i = 0; i < _pendingSync.Count; i++)
+            _pendingSync[i].Completion.TrySetResult(new PubResult(false, 0, false, false, error));
+        _pendingSync.Clear();
     }
 
     // ------------------------------------------------------------------ signals / accessors
@@ -507,12 +693,14 @@ public sealed class StreamsRuntime : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Volatile.Write(ref _accepting, 0);
         Volatile.Write(ref _stopping, 1);
+        _api.Dispose();
         Wake();
         try
         {
             if (_writer.IsAlive) _writer.Join();
         }
         catch { /* best effort */ }
+        FailPendingPubs("runtime stopped");
 
         // In-flight callback that beat the accepting flag may have enqueued after the writer's
         // final drain: recycle anything left before tearing the native pool down.
@@ -528,6 +716,11 @@ public sealed class StreamsRuntime : IDisposable
             cts.Dispose();
         }
 
+        if (_dedupeMaps is not null)
+        {
+            for (int i = 0; i < _dedupeMaps.Length; i++)
+                _dedupeMaps[i].Dispose();
+        }
         _ring.Dispose();
         _pool.Dispose();
         _wake.Dispose();

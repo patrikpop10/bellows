@@ -5,6 +5,7 @@
     <Project Path="src/Bellows.Messaging/Bellows.Messaging.csproj" />
     <Project Path="src/Bellows.Messaging.Generators/Bellows.Messaging.Generators.csproj" />
     <Project Path="src/Bellows.Streams/Bellows.Streams.csproj" />
+    <Project Path="src/Bellows.Streams.Client/Bellows.Streams.Client.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Bellows.Messaging.AotSmoke/Bellows.Messaging.AotSmoke.csproj" />

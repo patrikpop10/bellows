@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Bellows.Streams/Bellows.Streams.csproj" />
+    <ProjectReference Include="../../src/Bellows.Streams.Client/Bellows.Streams.Client.csproj" />
   </ItemGroup>
 
 </Project>

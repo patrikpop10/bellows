@@ -2,9 +2,10 @@
 
 Status: **PLAN — Phase 2 design frozen 2026-12-23.** Sibling doc for the v1 broker
 ([DESIGN.md](DESIGN.md)); answers DESIGN.md §13 risk 7 ("persistence needs its own design doc").
-M2.0–M2.2 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
+M2.0–M2.3 are landed (design doc + `Bellows.Client` fixes; segmented `MemoryMap` storage engine;
 source-gen config, wildcard non-overlap validation, non-blocking native ingest + writer thread,
-group commit, gap markers and PING health probes — 111 storage/runtime tests); M2.3–M2.6 are the
+group commit, gap markers and PING health probes; six-subject API, pull consumers, confirmed
+`$STREAM.PUB`, and the C# `StreamsClient` SDK — 119 storage/API/SDK tests); M2.4–M2.6 are the
 implementation milestones below.
 
 ## 1. Problem and boundary
@@ -253,6 +254,39 @@ live under the configurable `apiPrefix` (`$STREAM.` default):
   and never block the API pump; completion is guarded with `Interlocked.CompareExchange` so the
   reply publishes exactly once (`PublishInline(replyTo, …)`).
 
+### 6.3 Control wire formats (frozen in M2.3)
+
+- **Binary requests** start with `u16 tokenLen | token UTF-8 bytes`, then `u8 version (=1)` and
+  the message fields. JSON requests carry an optional `"token"` string property instead. When the
+  server has `--api-token`, mutating/admin endpoints (`PUB`, `CONSUMER.CREATE`, `CONSUMER.DELETE`,
+  `FETCH`, `ACK`) check it constant-time (`CryptographicOperations.FixedTimeEquals`); `INFO` is
+  read-only and open.
+- **Replies** echo `requestId` for muxed-inbox correlation. Every binary reply starts
+  `u8 version, u8 ok, u8 flags, u8 reserved, u64 requestId` (requestId at byte offset 4) so the
+  SDK can route any binary reply from its 12-byte prefix; JSON replies include `requestId`.
+- **`$STREAM.PUB`** request: token prefix, version, flags (bit0 `sync`), reserved u16, requestId
+  u64, msgId u64, streamLen/subjectLen/replyToLen/payloadLen (u32), then stream | subject |
+  replyTo | payload. Reply: version, ok, flags (bit0 `synced`, bit1 `deduplicated`), reserved,
+  requestId u64, seq u64, errorLen u32, error bytes. `msgId=0` disables dedupe; a non-zero id is
+  looked up in the stream's bounded `FlatMap<ulong,ulong>` window (evicting FIFO).
+- **`$STREAM.CONSUMER.FETCH`** binary request: token prefix, version, flags (bit0 `hasAckSeq`,
+  bit1 `nack`), reserved u16, requestId u64, streamLen/consumerLen/maxMessages (u32), ackSeq u64,
+  expiresMs u32, stream | consumer. If the request body's first byte is `{` the whole
+  request/reply pair is JSON (`stream`, `consumer`, `maxMessages`, optional `ackSeq`, `nack`,
+  `expiresMs`; records carry base64 `payload`).
+- Binary **FETCH reply** — 64-byte fixed header: version, ok, flags (bit0 `redelivered`, bit1
+  `more`), reserved, requestId u64, errorLen u32, recordCount u32, ackSeq u64, leaseFrom u64,
+  leaseTo u64, leaseDeadlineUnixMs i64, skipped u64, reserved u32; then error bytes, then records
+  each `seq u64, timestampUnixMs i64, subjectLen/replyToLen/payloadLen/flags/deliveryFlags (u32)`
+  (deliveryFlags bit0 `redelivered`) + subject | replyTo | payload bytes.
+- **`$STREAM.ACK`** binary request: token prefix, version, flags (bit0 `nack`), reserved u16,
+  streamLen u32, consumerLen u32, seq u64, stream | consumer. Fire-and-forget (no reply); serves
+  pull cursor acks and push delivery replies (`DELIVER.replyTo` = `$STREAM.ACK`).
+- **`CONSUMER.CREATE`** JSON: `requestId`, `stream`, `name`, optional `ephemeral`, `filterSubject`,
+  `start` (`first`/`all`, `last`/`new`, `seq:N`), `token`; reply `ok/error/requestId`, stream,
+  name, ephemeral, filterSubject, start, `ackSeq`, `firstSeq`. `CONSUMER.DELETE` JSON:
+  `stream`, `name`; reply `deleted`. Cursors/definitions stay under `consumers/<STREAM>/`.
+
 ### 6.1 Pull consumers
 
 - Durable state = `ackSeq` (last cumulative acked seq, 0 initially) + **serial lease**
@@ -292,16 +326,22 @@ live under the configurable `apiPrefix` (`$STREAM.` default):
 
 ## 7. Client SDKs (M2.3 pull / M2.4 push)
 
-### 7.1 C# `StreamsClient` (`src/Bellows.Streams.Client`)
+### 7.1 C# `StreamsClient` (`src/Bellows.Streams.Client` — landed M2.3)
 
 - Built over `BellowsClient` with **one muxed persistent inbox**: `client.Subscribe("_INBOX.streams.<hex>")`
   once, with `requestId` correlation inside request/response bodies. Do **not** use
   `BellowsClient.RequestAsync` per call: it `Subscribe`s a fresh `_INBOX.<guid>` each call and
   `EnsureAliasLocked` burns one permanent REG alias per call. Server replies with `PublishInline`;
   client acks through the constant `$STREAM.ACK` subject.
-- Surface: `FetchAsync`, `AckAsync`, `NackAsync`, `CreateConsumerAsync` (durable & ephemeral),
-  `PublishAsync`, and `ConsumeAsync` async iterator (auto-acks after the yield advances cleanly;
-  loop uses server long-poll so it never busy-spins).
+- Surface (implemented): `InfoAsync`, `CreateConsumerAsync` (durable & ephemeral), `DeleteConsumerAsync`,
+  `FetchAsync` (binary long-poll Fetch), `PublishAsync` (binary confirmed PUB + sync/msgId),
+  `AckAsync`/`NackAsync` (constant `$STREAM.ACK`), and `ConsumeAsync` async iterator
+  (`IAsyncEnumerable<FetchRecordWire>`, auto-acks each record after the caller advances past the
+  yield and piggybacks the cumulative `ackSeq` on the next long-poll Fetch; never busy-spins).
+  `StreamsClientOptions.ApiToken` flows into JSON and binary request token fields.
+- Gate (implemented): 150+ request/reply calls over one inbox under `ServerConfig.AliasMax = 100`
+  prove zero per-request alias burn; durable reload/cursor persistence and ephemeral no-file/
+  expiry hygiene are tested against a real in-process `bell` Server.
 - Push helper: subscribe `deliverSubject` with `client.Subscribe` so `AutoReconnect` replays it;
   handler acks/nacks via binary frames to `$STREAM.ACK`.
 - Gate: run against a server configured with `AliasMax` very small (e.g. 100) to prove zero
@@ -425,13 +465,24 @@ bstreams consumers --connect host:port                        # list consumers v
 | **M2.0** (done) | `docs/STREAMS.md`; `PublishInline`; reconnect pre-WELCOME state window; regression tests; all pre-existing suites green ×3 + AotSmoke. |
 | **M2.1** (done) | Segmented `MemoryMap` storage engine: headers, CRC scan recovery, group commit, retention, `ReadRecordAt` (plus data-dir lock, cursor atomic store, 25 tests). |
 | **M2.2** (done) | Config source-gen, wildcard non-overlap validation, reserved-prefix filter, non-blocking native size-class ingest (`NativeBlock` + `MpMcRing<nint>` free lists → `MpMcRing<IngestItem>`, zero managed allocation on the pump callback), writer thread (seq/CRC/mapped copy), group commit every `syncMs`, append/commit signals, reconnect gap markers, periodic `PingAsync` health probes. |
-| **M2.3** | 6-subject API, pull consumers + leases/long-poll, confirmed `$STREAM.PUB` + dedupe, C# `StreamsClient` with muxed inbox; tiny-`AliasMax` test. |
+| **M2.3** (done) | Six-subject API (binary + JSON FETCH), pull consumers with durable cursor + serial lease/long-poll/filter/NACK redelivery, confirmed `$STREAM.PUB` (sync barrier + bounded `FlatMap` msgId dedupe), constant-time `--api-token` on mutating endpoints, C# `StreamsClient` muxed inbox SDK; tiny-`AliasMax` no-burn test; durable reload/ephemeral expiry gates. |
 | **M2.4** | Push consumers + flow control/redelivery; C# push helper; `bellows-ts/streams` subpath with binary codecs and auto-ack; WS + TCP live tests. |
 | **M2.5** | `bstreams` CLI verbs/signals/exit codes; Streams test + AotSmoke projects; `scripts/streams-check.sh`; new CI jobs; `release-streams.yml`. |
 | **M2.6** | `bellows-draw` Streams integration: `DRAW` stream config, ephemeral replay consumer + live buffering/dedupe, auto-detect fallback, no-peers-replay killer e2e + crash/disk hygiene. |
 
 ## 14. Change notes
 
+- 2026-12-23 — M2.3 landed (`src/Bellows.Streams/Api/StreamsApiServer.cs`,
+  `src/Bellows.Streams/Wire/ControlWire.cs` + `ControlJson.cs`, `StreamsRuntime` confirmed-PUB
+  queue + `FlatMap<ulong,ulong>` dedupe window, `src/Bellows.Streams.Client/StreamsClient.cs`,
+  `tests/Bellows.Streams.Tests/ApiAndSdkTests.cs`): six fixed control subjects, binary/JSON
+  FETCH codecs, pull consumer state (durable cursor via atomic `.cur`, serial lease
+  from/to/deadline, cumulative ack clamping, filterSubject scanning/auto-skip, lease/NACK
+  redelivery, long-poll on append signals with single-completion guard), confirmed PUB with
+  msync+fsync sync barrier and bounded msgId dedupe, constant-time API token, info JSON,
+  durable `.json` definitions + reload, ephemeral memory-only consumers with inactivity reaper,
+  muxed-inbox `StreamsClient` (Info/Create/Delete/Fetch/Publish/Ack/Nack/Consume async iterator).
+  119 Streams tests green.
 - 2026-12-23 — M2.2 landed (`Config/`, `Runtime/`, `tests/Bellows.Streams.Tests`):
   `SubjectPatterns` (token wildcard matcher + symmetric overlap checker with `>` = ≥1 token);
   `StreamsConfig` loaded through the System.Text.Json source-gen `StreamsJsonContext` (camelCase,

@@ -15,6 +15,7 @@ public sealed class PubRequest
     public bool Sync { get; set; }
     public ulong RequestId { get; set; }
     public ulong MsgId { get; set; }
+    public byte[] Stream { get; set; } = [];
     public byte[] Subject { get; set; } = [];
     public byte[] ReplyTo { get; set; } = [];
     public byte[] Payload { get; set; } = [];
@@ -128,7 +129,7 @@ public static class ControlWire
     // ------------------------------------------------------------------ $STREAM.PUB
     public static byte[] EncodePubRequest(PubRequest r)
     {
-        byte[] body = new byte[32 + r.Token.Length + r.Subject.Length + r.ReplyTo.Length + r.Payload.Length];
+        byte[] body = new byte[38 + r.Token.Length + r.Stream.Length + r.Subject.Length + r.ReplyTo.Length + r.Payload.Length];
         var w = new W(body);
         w.StrPrefix(r.Token);
         w.U8(Version);
@@ -136,9 +137,11 @@ public static class ControlWire
         w.U16(0);
         w.U64(r.RequestId);
         w.U64(r.MsgId);
+        w.U32((uint)r.Stream.Length);
         w.U32((uint)r.Subject.Length);
         w.U32((uint)r.ReplyTo.Length);
         w.U32((uint)r.Payload.Length);
+        w.Bytes(r.Stream);
         w.Bytes(r.Subject);
         w.Bytes(r.ReplyTo);
         w.Bytes(r.Payload);
@@ -157,9 +160,11 @@ public static class ControlWire
             r.U16();
             ulong requestId = r.U64();
             ulong msgId = r.U64();
+            int streamLen = r.Len32(256);
             int subjLen = r.Len32(1 << 20);
             int replyLen = r.Len32(1 << 20);
             int payloadLen = r.Len32(64 << 20);
+            byte[] stream = r.Bytes(streamLen);
             byte[] subject = r.Bytes(subjLen);
             byte[] replyTo = r.Bytes(replyLen);
             byte[] payload = r.Bytes(payloadLen);
@@ -170,6 +175,7 @@ public static class ControlWire
                 Sync = (flags & 1) != 0,
                 RequestId = requestId,
                 MsgId = msgId,
+                Stream = stream,
                 Subject = subject,
                 ReplyTo = replyTo,
                 Payload = payload,

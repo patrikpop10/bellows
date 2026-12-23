@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Bellows.Streams.Client: C# SDK over Bellows.Client (docs/STREAMS.md §7.1). Uses a muxed
+       persistent inbox + requestId correlation so per-request calls never burn REG aliases. -->
+  <PropertyGroup>
+    <RootNamespace>Bellows.Streams.Client</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Bellows.Client/Bellows.Client.csproj" />
+    <!-- Shared control-plane wire codecs/DTOs live in the Streams engine project. -->
+    <ProjectReference Include="../Bellows.Streams/Bellows.Streams.csproj" />
+  </ItemGroup>
+
+</Project>
