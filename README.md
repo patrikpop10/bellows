@@ -9,12 +9,15 @@ protocol with per-connection subject aliasing: once a subject is `REG`'d, publis
 fixed header + payload; routing never parses strings. Zero GC on the hot path, bounded memory by
 construction, single native binary, no runtime install.
 
-**Status:** Current release is **`v0.2.0`** on [GitHub Releases](https://github.com/patrikpop10/bellows/releases/tag/v0.2.0)
-— adds the opt-in native **WebSocket lane (`--ws-port`)** on top of v0.1.x (M9 mesh, NATS ingest bridge,
-Docker support). NativeAOT binaries for linux-x64, **linux-arm64**, win-x64 (~3.0–3.8 MB compressed archives;
-early v0.1.0 archives were ~1.5 MB before mesh/bridge additions), SHA-256 `checksums.txt`, version stamped
-in-binary (`bell --version`, reporting real host mode `aot`/`jit`). CI downloads its own published assets
-and runs them as the gate (`verify-assets` green on all three RIDs for `v0.2.0`). M8 ✅ — the ISA ladder is built and **executed** at every x86-64 baseline on real
+**Status:** Current release is **`v0.3.0`** on [GitHub Releases](https://github.com/patrikpop10/bellows/releases/tag/v0.3.0)
+— adds the **Bellows Streams** sidecar deliverables (`bstreams` released alongside as
+[`bstreams-v0.3.0`](https://github.com/patrikpop10/bellows/releases/tag/bstreams-v0.3.0)) and
+`Bellows.Client` parity fixes on top of v0.2.0's opt-in native **WebSocket lane (`--ws-port`)** /
+v0.1.x (M9 mesh, NATS ingest bridge, Docker support). NativeAOT binaries for linux-x64, **linux-arm64**,
+win-x64 (~3.0–3.8 MB compressed archives; early v0.1.0 archives were ~1.5 MB before mesh/bridge additions),
+SHA-256 `checksums.txt`, version stamped in-binary (`bell --version`, reporting real host mode `aot`/`jit`).
+CI downloads its own published assets and runs them as the gate (`verify-assets` green on all three RIDs
+for `v0.2.0`; every new tag, including `v0.3.0`, runs the same gate). M8 ✅ — the ISA ladder is built and **executed** at every x86-64 baseline on real
 and CPUID-verified qemu-masked CPUs (43/43 cells green, 58/58 AotSmoke per RUN cell, zero SIGILL,
 refusals verified by message not just exit code; `docs/PORTABILITY.md`), and the new
 `portability-matrix` CI leg is green on main.
@@ -46,8 +49,8 @@ included; `docs/PROTOCOL.md` §13, DESIGN §26). **Bellows Streams** ✅ — dur
 confirmed `$STREAM.PUB`, pull + push consumers (`ackPolicy: explicit|none`), C# `StreamsClient` +
 `bellows-ts/streams`, full `bstreams` CLI, NativeAOT smoke, `scripts/streams-check.sh` and a separate
 `bstreams-v*` release workflow (`docs/STREAMS.md`; user guide `docs/USAGE.md` §8). `bstreams` artifacts
-are separate from the broker release (`bell` v0.2.0 assets do not contain them; tag `bstreams-v*` to
-publish). `bellows-draw` replays boards with zero peers online from the Streams disk log
+are separate from the broker release (`bstreams-v0.3.0` is the first Streams release; `bell` assets do not
+contain them; future releases use `bstreams-v*` tags). `bellows-draw` replays boards with zero peers online from the Streams disk log
 (`bellows-draw/streams.json` + browser auto-detect). Next: TLS, `MPUB` — DESIGN §7 tail (durable
 streams are the separate sidecar product, not broker disk state). Open
 non-code items: M6's 12-h soak still needs one uninterrupted powered window (`scripts/soak.sh`,
@@ -95,10 +98,10 @@ floor belongs to NativeAOT itself, not to us: the JIT path refuses the same pre-
 so there is no old-hardware fallback — but both refuse *cleanly* (a one-line diagnostic, never a
 SIGILL), and `install.sh` now checks the CPU flags before downloading. No .NET runtime, no clang — those
 only appear on the **build-from-source** path, which needs the .NET 11 SDK and (for AOT legs,
-Linux) clang. Manual asset fetch still works: `gh release download v0.2.0 -R patrikpop10/bellows
+Linux) clang. Manual asset fetch still works: `gh release download v0.3.0 -R patrikpop10/bellows
 -p 'bell-*' -p 'checksums.txt'` (verify with `sha256sum -c checksums.txt --ignore-missing`; run the extracted
-`./bell serve`). `install.sh` with no `--version` resolves GitHub's `releases/latest`, which is `v0.2.0` today;
-pass `--version v0.2.0` (or `BELL_VERSION=v0.2.0`) to pin it explicitly.
+`./bell serve`). `install.sh` with no `--version` resolves GitHub's `releases/latest`, which is `v0.3.0` today;
+pass `--version v0.3.0` (or `BELL_VERSION=v0.3.0`) to pin it explicitly.
 Both scripts are CI-gated on every release tag (release.yml verify-assets runs them as a user would).
 
 ## Client usage (works today, JIT or AOT)
@@ -285,7 +288,7 @@ bstreams tail --connect 127.0.0.1:4222 --stream DRAW --filter 'draw.abc.events' 
 | ~~M9~~ ✅ | Clustering: static route mesh over `CAP_ROUTE` — RSUB/RUNSUB interest announcements, structural loop-freedom (announce local-only + never re-forward, replacing the never-materialized "origin slot" plan), per-publish peer mask that also collapses overlapping legs to one copy, route heartbeat + redial + full replay, mesh-wide queue groups with member-count weighting; 24 cluster tests + a 3-process `mesh-check.sh` gate (see `docs/CLUSTERING.md`) |
 | post-1.0 NATS bridge + Docker ✅ | `--nats-port` bridge reviving the retained M0 text parser (`nats.go`/natscli clients share subjects, queue groups and mesh), plus NativeAOT container image + acceptance scripts |
 | post-1.0 WebSocket lane ✅ | Native opt-in `--ws-port` serving BWP over RFC 6455 on the exact same `Conn` session class (browsers via `bellows-ts` 0.2.0 with no relay) — released in **v0.2.0** (`docs/PROTOCOL.md` §13, `docs/DESIGN.md` §26) |
-| Phase 2 Bellows Streams ✅ | Separate in-repo sidecar `bstreams`: segmented MemoryMap log, 6-subject API, pull/push consumers, C# `StreamsClient` + `bellows-ts/streams`, CLI/AOT smoke/streams-check/CI/release-streams, `bellows-draw` zero-peer replay — `docs/STREAMS.md` (M2.0–M2.6; not tagged as a bstreams release yet) |
+| Phase 2 Bellows Streams ✅ | Separate in-repo sidecar `bstreams`: segmented MemoryMap log, 6-subject API, pull/push consumers, C# `StreamsClient` + `bellows-ts/streams`, CLI/AOT smoke/streams-check/CI/release-streams, `bellows-draw` zero-peer replay — `docs/STREAMS.md` (M2.0–M2.6; released as `bstreams-v0.3.0`) |
 
 Still deferred in `bell` core: native TLS (`SslStream` trim/AOT audit — use `wss://` via edge proxy), `MPUB`,
 MQTT, `$SYS` telemetry. Durable streams / JetStream-style persistence ship as the **separate sidecar product**

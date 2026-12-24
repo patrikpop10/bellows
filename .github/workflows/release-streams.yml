@@ -115,6 +115,7 @@ jobs:
             rid: win-x64
     runs-on: ${{ matrix.os }}
     steps:
+      - uses: actions/checkout@v4
       - name: Download release assets
         env:
           GH_TOKEN: ${{ github.token }}

@@ -260,27 +260,27 @@ w2.Subscribe("jobs.>", OnJob, queue: "workers");   // same group, different node
 
 Server-side setup, link ownership, and `/varz` route fields: `docs/OPS.md §8`. Design, decisions, and
 measurements: `docs/CLUSTERING.md`.
-## 7. WebSocket and browser clients (v0.2.0)
+## 7. WebSocket and browser clients (v0.2.0+, current release v0.3.0)
 
 `bell` **0.2.0** can terminate RFC 6455 WebSocket directly on a dedicated port (`--ws-port`) and run **the
 exact same `Conn` BWP session class** over it. There is no JSON proxy protocol and no Node relay required —
 browsers running [`bellows-ts`](https://github.com/patrikpop10/bellows-ts) **0.2.0** send and receive ordinary
 BWP binary frames inside WebSocket **Binary** messages.
 
-### Getting a `bell` with `--ws-port` (release `v0.2.0`)
+### Getting a `bell` with `--ws-port` (current release `v0.3.0`; WS lane since `v0.2.0`)
 
-`install.sh` installs the latest GitHub release by default — currently **`v0.2.0`** — and `bell update` from an
+`install.sh` installs the latest GitHub release by default — currently **`v0.3.0`** — and `bell update` from an
 older release upgrades to it (asset naming and `checksums.txt` format unchanged):
 
 ```bash
-# One-line install (defaults to GitHub releases/latest = v0.2.0 today):
+# One-line install (defaults to GitHub releases/latest = v0.3.0 today):
 curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install.sh | bash
 # Or pin explicitly:
-curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install.sh | bash -s -- --version v0.2.0
-bell --version    # bell 0.2.0+<commit> (linux-x64, aot)
+curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install.sh | bash -s -- --version v0.3.0
+bell --version    # bell 0.3.0+<commit> (linux-x64, aot)
 
 # Or download release assets manually (linux-x64, linux-arm64 .tar.gz; win-x64 .zip) + checksums.txt:
-gh release download v0.2.0 -R patrikpop10/bellows -p 'bell-*' -p 'checksums.txt'
+gh release download v0.3.0 -R patrikpop10/bellows -p 'bell-*' -p 'checksums.txt'
 sha256sum -c checksums.txt --ignore-missing
 ```
 
@@ -445,9 +445,12 @@ bstreams serve --data ./bstreams-data --connect 127.0.0.1:4222 --config streams.
 
 - `bstreams-v*` tags trigger `.github/workflows/release-streams.yml`, which publishes
   `bstreams-<version>-<linux-x64|linux-arm64>.tar.gz`, `bstreams-<version>-win-x64.zip` and
-  `checksums.txt`, then verifies `--version` on downloaded assets. `release.yml`, `install.sh`,
-  `install.ps1` and `bell` packaging are untouched; the `bell` `v0.2.0` release assets do **not**
-  include `bstreams`.
+  `checksums.txt`, then verifies `--version` on downloaded assets. The first Streams release is
+  [`bstreams-v0.3.0`](https://github.com/patrikpop10/bellows/releases/tag/bstreams-v0.3.0) (assets:
+  `bstreams-0.3.0-*.tar.gz|.zip`, `checksums.txt`). `release.yml`, `install.sh`, `install.ps1` and
+  `bell` packaging are untouched; the `bell` release assets do **not** include `bstreams`.
+  Install a released sidecar with `gh release download bstreams-v0.3.0 -R patrikpop10/bellows
+  -p 'bstreams-*' -p 'checksums.txt'` + `sha256sum -c checksums.txt --ignore-missing`.
 - `<dataDir>` layout: `bstreams.lock` (`FileShare.None`; a second `serve` exits **3**),
   `streams/<NAME>/seg-<20-digit index>.bst` (fixed-size preallocated segments; header 64 B, record
   header 40 B), `consumers/<STREAM>/<NAME>.json` + `.cur` (durable consumers only; ephemeral

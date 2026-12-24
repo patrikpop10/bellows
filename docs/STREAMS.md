@@ -534,8 +534,8 @@ Implementation notes (beyond the design bullets below):
   win-x64), `streams-e2e` (publishes AOT bell + bstreams, runs `scripts/streams-check.sh`);
   all pre-existing jobs/steps untouched.
 - Release: `.github/workflows/release-streams.yml` triggered on `bstreams-v*` tags publishes
-  `bstreams-<ver>-<rid>.tar.gz|.zip` + checksums and verifies `--version`; `release.yml`,
-  `install.sh`, `install.ps1` and `bell` packaging untouched.
+  `bstreams-<ver>-<rid>.tar.gz|.zip` + checksums and verifies `--version`; first Streams release
+  **`bstreams-v0.3.0`**. `release.yml`, `install.sh`, `install.ps1` and `bell` packaging untouched.
 - Local suites after M2.0 edits: `dotnet build Bellows.slnx -c Release`, `dotnet test
   tests/Bellows.Tests -c Release`, `dotnet test tests/Bellows.Messaging.Tests -c Release`,
   `dotnet publish tests/Bellows.AotSmoke -c Release -r linux-x64` and run the smoke.
