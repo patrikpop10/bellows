@@ -430,10 +430,29 @@ publishers / browser clients ──BWP──▶ bell serve ◀── BWP (TCP) �
                                             └──── $STREAM.* control ───┘ consumers + admin
 ```
 
-### 8.1 Build, run, release
+### 8.1 Install, build, run, release
 
 ```bash
-# NativeAOT sidecar binary (separate from `bell`; no broker changes)
+# Install the released sidecar (same contract as bell's installer, separate bstreams-v* tags)
+curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install-streams.sh | bash
+# or pin/prefix/no-path:
+curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install-streams.sh \
+  | bash -s -- --version bstreams-v0.3.0 --prefix "$HOME/.local/bin" --no-path
+# Windows x64 (from a clone):
+pwsh scripts/install-streams.ps1 [-Version bstreams-v0.3.0] [-Prefix "$env:LOCALAPPDATA\Programs\bstreams"] [-NoPath]
+bstreams --version
+```
+
+`install-streams.sh` / `install-streams.ps1` resolve the latest `bstreams-v*` release (not GitHub
+`releases/latest`, which is `bell`), download `bstreams-<version>-<rid>.tar.gz|.zip`, verify
+SHA-256 against `checksums.txt`, install `bstreams` (`bstreams.exe`) and add it to PATH; env
+equivalents `BSTREAMS_VERSION`, `BSTREAMS_PREFIX`, `BSTREAMS_REPO`; `--version` accepts
+`bstreams-v0.3.0`, `v0.3.0`, or `0.3.0`; the x86-64-v2 + glibc >= 2.34 platform gates match `bell`.
+
+Build from source instead (no broker changes required):
+
+```bash
+# NativeAOT sidecar binary (separate from `bell`)
 dotnet publish tools/Bellows.Streams -c Release -r linux-x64
 # -> tools/Bellows.Streams/bin/Release/net11.0/linux-x64/publish/bstreams
 bstreams --version
@@ -445,12 +464,14 @@ bstreams serve --data ./bstreams-data --connect 127.0.0.1:4222 --config streams.
 
 - `bstreams-v*` tags trigger `.github/workflows/release-streams.yml`, which publishes
   `bstreams-<version>-<linux-x64|linux-arm64>.tar.gz`, `bstreams-<version>-win-x64.zip` and
-  `checksums.txt`, then verifies `--version` on downloaded assets. The first Streams release is
+  `checksums.txt`, then verifies `--version` **and the `install-streams.sh` / `.ps1` installers**
+  on downloaded assets. The first Streams release is
   [`bstreams-v0.3.0`](https://github.com/patrikpop10/bellows/releases/tag/bstreams-v0.3.0) (assets:
   `bstreams-0.3.0-*.tar.gz|.zip`, `checksums.txt`). `release.yml`, `install.sh`, `install.ps1` and
   `bell` packaging are untouched; the `bell` release assets do **not** include `bstreams`.
-  Install a released sidecar with `gh release download bstreams-v0.3.0 -R patrikpop10/bellows
-  -p 'bstreams-*' -p 'checksums.txt'` + `sha256sum -c checksums.txt --ignore-missing`.
+  or install it with `curl -fsSL .../scripts/install-streams.sh | bash`; manual asset fetch:
+  `gh release download bstreams-v0.3.0 -R patrikpop10/bellows -p 'bstreams-*' -p 'checksums.txt'`
+  + `sha256sum -c checksums.txt --ignore-missing`.
 - `<dataDir>` layout: `bstreams.lock` (`FileShare.None`; a second `serve` exits **3**),
   `streams/<NAME>/seg-<20-digit index>.bst` (fixed-size preallocated segments; header 64 B, record
   header 40 B), `consumers/<STREAM>/<NAME>.json` + `.cur` (durable consumers only; ephemeral

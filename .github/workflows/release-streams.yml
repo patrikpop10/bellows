@@ -138,3 +138,20 @@ jobs:
           BIN=$( [ "$RUNNER_OS" = "Windows" ] && echo ./dist/bstreams.exe || echo ./bstreams )
           "$BIN" --version | tee version.txt
           grep -F "${GITHUB_REF_NAME#bstreams-v}" version.txt
+      # User-facing entry point for the sidecar: same contract as bell's installers.
+      - name: Installer script (unix)
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          bash scripts/install-streams.sh --version "$GITHUB_REF_NAME" --prefix "$RUNNER_TEMP/bstreams" --no-path
+          "$RUNNER_TEMP/bstreams/bstreams" --version | grep -F "${GITHUB_REF_NAME#bstreams-v}"
+      - name: Installer script (windows)
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          ./scripts/install-streams.ps1 -Version $env:GITHUB_REF_NAME -Token $env:GH_TOKEN -Prefix "$env:RUNNER_TEMP\bstreams" -NoPath
+          & "$env:RUNNER_TEMP\bstreams\bstreams.exe" --version | Select-String $env:GITHUB_REF_NAME.Substring('bstreams-v'.Length)

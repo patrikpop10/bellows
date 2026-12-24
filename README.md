@@ -88,6 +88,23 @@ pwsh scripts/install.ps1      # Windows x64: -> %LOCALAPPDATA%\Programs\bell + u
 After that first install, keep it current with the CLI itself: `bell update --check` (exit code
 tells scripts) or `bell update` to self-replace — checksum-verified against `checksums.txt`.
 
+The Streams sidecar has its **own installer** for its separate `bstreams-v*` release line (it does
+not overwrite or stand in for `bell`, and `bell update` only updates `bell`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install-streams.sh | bash
+# pin / choose prefix (same flags/env contract as the bell installer):
+curl -fsSL https://raw.githubusercontent.com/patrikpop10/bellows/main/scripts/install-streams.sh \
+  | bash -s -- --version bstreams-v0.3.0 --prefix "$HOME/.local/bin" --no-path
+# Windows x64 (from a clone; script is also runnable from the repo):
+pwsh scripts/install-streams.ps1      # -> %LOCALAPPDATA%\Programs\bstreams\bstreams.exe + user PATH
+```
+
+`install-streams.sh` resolves the newest `bstreams-v*` GitHub release, downloads
+`bstreams-<version>-<rid>.tar.gz`, verifies it against `checksums.txt`, installs `bstreams` on
+PATH, and smoke-checks `bstreams --version`. Env equivalents: `BSTREAMS_VERSION`,
+`BSTREAMS_PREFIX`, `BSTREAMS_REPO`; `--version` accepts `bstreams-v0.3.0`, `v0.3.0`, or `0.3.0`.
+
 The scripts use `gh` when present, otherwise plain `curl`/`Invoke-WebRequest` — the repo is
 public, no token needed; `--version TAG` / `-Version` pins a release. What a fresh
 machine needs to **run** the binary is nothing beyond the OS: the NativeAOT build links
@@ -216,6 +233,11 @@ bstreams tail --connect 127.0.0.1:4222 --stream DRAW --filter 'draw.abc.events' 
   mmap log survives crash/`kill -9` (CRC scan recovery), consumer delivery is at-least-once.
   `>` streams skip `apiPrefix`/`_INBOX.`/`$SYS.` (no self-ingest loop); subject patterns are validated
   pairwise non-overlapping within a stream.
+- **Install / release:** `scripts/install-streams.sh` (Linux) and `scripts/install-streams.ps1`
+  (Windows) mirror `bell`'s installers against the separate `bstreams-v*` release line; the
+  `bstreams-v0.3.0` release ships `bstreams-0.3.0-{linux-x64,linux-arm64}.tar.gz`,
+  `bstreams-0.3.0-win-x64.zip`, `checksums.txt`, and the release workflow verifies the installer
+  against the downloaded assets on all three RIDs.
 - **C# SDK** (`src/Bellows.Streams.Client`, `StreamsClient`): one persistent muxed inbox
   (`_INBOX.streams.<hex>`) + `requestId` correlation and inline server replies — no per-request REG
   alias burn. `InfoAsync`, `CreateConsumerAsync`, `DeleteConsumerAsync`, `PublishAsync`, `FetchAsync`,
